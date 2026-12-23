@@ -19,9 +19,9 @@ struct _WpModemManager {
   WpPlugin parent;
   WpPlugin *dbus;
   GDBusObjectManager *manager;
-  GList *voice;
-  GList *calls;
-  guint n_calls;
+  GHashTable *calls;
+  gboolean in_progress;
+  gchar *audio_path;
 };
 
 enum {
@@ -44,239 +44,209 @@ G_DECLARE_FINAL_TYPE (WpModemManager, wp_modem_manager,
 
 G_DEFINE_TYPE (WpModemManager, wp_modem_manager, WP_TYPE_PLUGIN)
 
+#define MM_VOICE "org.freedesktop.ModemManager1.Modem.Voice"
+#define MM_CALL "org.freedesktop.ModemManager1.Call"
+
+enum {
+  PROP_0,
+  PROP_IN_PROGRESS,
+  PROP_AUDIO_PATH,
+  N_PROPS,
+};
+
+static GParamSpec *properties[N_PROPS];
+
 static void
 wp_modem_manager_init (WpModemManager * self)
 {
-}
-
-static gboolean
-is_active_state (gint32 state)
-{
-  return state == MM_CALL_STATE_DIALING
-      || state == MM_CALL_STATE_RINGING_OUT
-      || state == MM_CALL_STATE_ACTIVE;
+  self->calls = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+      g_object_unref);
 }
 
 static void
-active_calls_inc (WpModemManager * wpmm)
+wp_modem_manager_finalize (GObject * object)
 {
-  wpmm->n_calls++;
-  if (wpmm->n_calls == 1) {
-    wp_info_object (wpmm, "modem call started");
-    g_signal_emit (wpmm, signals[SIGNAL_CALL_START], 0);
-  }
-}
-static void
-active_calls_dec (WpModemManager * wpmm)
-{
-  wpmm->n_calls--;
-  if (wpmm->n_calls == 0) {
-    wp_info_object (wpmm, "modem call stopped");
-    g_signal_emit (wpmm, signals[SIGNAL_CALL_STOP], 0);
-  }
+  WpModemManager *self = WP_MODEM_MANAGER (object);
+  g_hash_table_unref (self->calls);
+  g_free (self->audio_path);
+  G_OBJECT_CLASS (wp_modem_manager_parent_class)->finalize (object);
 }
 
 static void
-on_call_state_change (GDBusProxy * iface,
-                      gchar * sender,
-                      gchar * signal,
-                      GVariant * params,
-                      gpointer data)
+wp_modem_manager_get_property (GObject * object, guint id, GValue * value,
+    GParamSpec * pspec)
 {
-  WpModemManager *wpmm = WP_MODEM_MANAGER (data);
-  gint32 old, new;
-  guint32 reason;
+  WpModemManager *self = WP_MODEM_MANAGER (object);
 
-  if (g_strcmp0 (signal, "StateChanged"))
-    return;
-
-  g_variant_get (params, "(iiu)", &old, &new, &reason);
-
-  if (!is_active_state (old) && is_active_state (new)) {
-    active_calls_inc (wpmm);
-  } else if (is_active_state (old) && !is_active_state (new)) {
-    active_calls_dec (wpmm);
+  switch (id) {
+    case PROP_IN_PROGRESS:
+      g_value_set_boolean (value, self->in_progress);
+      break;
+    case PROP_AUDIO_PATH:
+      g_value_set_string (value, self->audio_path);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, id, pspec);
   }
+}
+
+/* Keep the original start/stop semantics, including outgoing ringback.
+ * An explicit media path is safe to select only after answer. */
+static void
+update_state (WpModemManager * self)
+{
+  GHashTableIter iter;
+  gpointer call;
+  guint active = 0;
+  gboolean in_progress = FALSE, complete = TRUE;
+  g_autoptr (GVariant) path = NULL;
+  const gchar *audio_path = NULL;
+
+  g_hash_table_iter_init (&iter, self->calls);
+  while (g_hash_table_iter_next (&iter, NULL, &call)) {
+    g_autoptr (GVariant) state = g_dbus_proxy_get_cached_property (call, "State");
+    if (!state || !g_variant_is_of_type (state, G_VARIANT_TYPE_INT32)) {
+      complete = FALSE;
+      continue;
+    }
+
+    switch (g_variant_get_int32 (state)) {
+      case MM_CALL_STATE_ACTIVE:
+        if (++active == 1)
+          path = g_dbus_proxy_get_cached_property (call, "AudioPath");
+        G_GNUC_FALLTHROUGH;
+      case MM_CALL_STATE_DIALING:
+      case MM_CALL_STATE_RINGING_OUT:
+        in_progress = TRUE;
+        break;
+    }
+  }
+
+  if (complete && active == 1 && path &&
+      g_variant_is_of_type (path, G_VARIANT_TYPE_STRING))
+    audio_path = g_variant_get_string (path, NULL);
+
+  g_object_freeze_notify (G_OBJECT (self));
+  if (g_strcmp0 (self->audio_path, audio_path)) {
+    g_free (self->audio_path);
+    self->audio_path = g_strdup (audio_path);
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_AUDIO_PATH]);
+  }
+  if (self->in_progress != in_progress) {
+    self->in_progress = in_progress;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IN_PROGRESS]);
+    g_signal_emit (self, signals[in_progress ? SIGNAL_CALL_START : SIGNAL_CALL_STOP], 0);
+  }
+  g_object_thaw_notify (G_OBJECT (self));
 }
 
 static void
 bind_call (GObject * obj, GAsyncResult * res, gpointer data)
 {
-  WpModemManager *wpmm = WP_MODEM_MANAGER (data);
-  g_autoptr (GError) err = NULL;
-  GDBusProxy *call;
-  g_autoptr (GVariant) prop = NULL;
-  gint init_state;
+  g_autoptr (WpModemManager) self = data;
+  g_autoptr (GError) error = NULL;
+  const gchar *path = g_dbus_proxy_get_object_path (G_DBUS_PROXY (obj));
+  gboolean ok = g_async_initable_init_finish (G_ASYNC_INITABLE (obj), res,
+      &error);
 
-  call = g_dbus_proxy_new_finish (res, &err);
-  if (call == NULL) {
-    g_prefix_error (&err, "Failed to get call: ");
-    wp_warning_object (wpmm, "%s", err->message);
+  /* The owner or the call may have disappeared while GetAll was pending.
+   * A new call may even have reused the same path. */
+  if (g_hash_table_lookup (self->calls, path) != obj)
+    return;
+
+  if (!ok) {
+    wp_warning_object (self, "Failed to get call: %s", error->message);
     return;
   }
-
-  prop = g_dbus_proxy_get_cached_property (call, "State");
-  if (prop == NULL) {
-    wp_warning_object (wpmm, "Failed to get initial call state");
-  } else {
-    g_variant_get (prop, "i", &init_state);
-
-    if (is_active_state (init_state))
-      active_calls_inc (wpmm);
-  }
-
-  wpmm->calls = g_list_prepend (wpmm->calls, call);
-  g_signal_connect (call, "g-signal", G_CALLBACK (on_call_state_change), wpmm);
+  g_signal_connect_object (obj, "g-properties-changed",
+      G_CALLBACK (update_state), self, G_CONNECT_SWAPPED);
+  update_state (self);
 }
 
-static gint
-match_call_path (gconstpointer a, gconstpointer b)
-{
-  GDBusProxy *call;
-  const gchar *path, *call_path;
-
-  if (G_IS_DBUS_PROXY (a)) {
-    call = G_DBUS_PROXY (a);
-    path = b;
-  } else if (G_IS_DBUS_PROXY (b)) {
-    call = G_DBUS_PROXY (b);
-    path = a;
-  } else {
-    return 1;
-  }
-
-  call_path = g_dbus_proxy_get_object_path (call);
-  return g_strcmp0 (path, call_path);
-}
-
+/* Voice.Calls is the authoritative list for both existing and new calls.
+ * Call objects themselves are outside the modem ObjectManager. */
 static void
-on_voice_signal (GDBusProxy * iface,
-                 gchar * sender,
-                 gchar * signal,
-                 GVariant * params,
-                 gpointer data)
+sync_calls (WpModemManager * self)
 {
-  WpModemManager *wpmm = WP_MODEM_MANAGER (data);
-  GList *deleted;
-  gchar *path;
-  g_autoptr (GDBusConnection) conn = NULL;
+  GDBusObjectManagerClient *manager = G_DBUS_OBJECT_MANAGER_CLIENT (self->manager);
+  g_autofree gchar *owner = g_dbus_object_manager_client_get_name_owner (manager);
+  g_autoptr (GHashTable) calls = g_hash_table_new_full (g_str_hash, g_str_equal,
+      g_free, g_object_unref);
+  g_autolist (GDBusObject) objects = NULL;
 
-  g_object_get (wpmm->dbus, "connection", &conn, NULL);
+  if (owner)
+    objects = g_dbus_object_manager_get_objects (self->manager);
 
-  if (!g_strcmp0 (signal, "CallAdded")) {
-    g_variant_get (params, "(&o)", &path);
-    g_dbus_proxy_new (conn,
-                      G_DBUS_PROXY_FLAGS_NONE,
-                      NULL,
-                      "org.freedesktop.ModemManager1",
-                      path,
-                      "org.freedesktop.ModemManager1.Call",
-                      NULL,
-                      bind_call,
-                      wpmm);
-  } else if (!g_strcmp0 (signal, "CallDeleted")) {
-    g_variant_get (params, "(&o)", &path);
+  for (GList *l = objects; l; l = l->next) {
+    g_autoptr (GDBusInterface) voice = g_dbus_object_get_interface (l->data, MM_VOICE);
+    g_autoptr (GVariant) paths = NULL;
+    GVariantIter iter;
+    const gchar *path;
 
-    // The user shouldn't have hundreds of calls, so just linear search.
-    deleted = g_list_find_custom (wpmm->calls, path, match_call_path);
-    if (deleted) {
-      g_object_unref (deleted->data);
-      wpmm->calls = g_list_delete_link (wpmm->calls, deleted);
+    if (!voice)
+      continue;
+    paths = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (voice), "Calls");
+    if (!paths || !g_variant_is_of_type (paths, G_VARIANT_TYPE_OBJECT_PATH_ARRAY))
+      continue;
+
+    g_variant_iter_init (&iter, paths);
+    while (g_variant_iter_next (&iter, "&o", &path)) {
+      GDBusProxy *call = g_hash_table_lookup (self->calls, path);
+
+      if (g_hash_table_contains (calls, path))
+        continue;
+      if (call && g_str_equal (g_dbus_proxy_get_name (call), owner)) {
+        g_hash_table_insert (calls, g_strdup (path), g_object_ref (call));
+        continue;
+      }
+
+      call = g_object_new (G_TYPE_DBUS_PROXY,
+          "g-connection", g_dbus_object_manager_client_get_connection (manager),
+          "g-name", owner, "g-object-path", path, "g-interface-name", MM_CALL,
+          NULL);
+      g_hash_table_insert (calls, g_strdup (path), call);
+      g_async_initable_init_async (G_ASYNC_INITABLE (call), G_PRIORITY_DEFAULT,
+          NULL, bind_call, g_object_ref (self));
     }
   }
+
+  g_hash_table_unref (self->calls);
+  self->calls = g_steal_pointer (&calls);
+  update_state (self);
 }
 
 static void
-list_calls_done (GObject * obj,
-                 GAsyncResult *res,
-                 gpointer data)
+on_properties_changed (GDBusObjectManagerClient * manager,
+    GDBusObjectProxy * object, GDBusProxy * iface, GVariant * changed,
+    const gchar *const * invalidated, WpModemManager * self)
 {
-  WpModemManager *wpmm = WP_MODEM_MANAGER (data);
-  g_autoptr (GVariant) params = NULL;
-  g_autoptr (GVariantIter) calls = NULL;
-  gchar *path;
-  g_autoptr (GError) err = NULL;
-  g_autoptr (GDBusConnection) conn = NULL;
-
-  params = g_dbus_proxy_call_finish (G_DBUS_PROXY (obj), res, &err);
-  if (params == NULL) {
-    g_prefix_error (&err, "Failed to list active calls on startup: ");
-    wp_warning_object (wpmm, "%s", err->message);
-    return;
-  }
-
-  g_object_get (wpmm->dbus, "connection", &conn, NULL);
-
-  g_variant_get (params, "(ao)", &calls);
-  while (g_variant_iter_loop (calls, "&o", &path)) {
-    g_dbus_proxy_new (conn,
-                      G_DBUS_PROXY_FLAGS_NONE,
-                      NULL,
-                      "org.freedesktop.ModemManager1",
-                      path,
-                      "org.freedesktop.ModemManager1.Call",
-                      NULL,
-                      bind_call,
-                      wpmm);
-  }
+  if (g_str_equal (g_dbus_proxy_get_interface_name (iface), MM_VOICE))
+    sync_calls (self);
 }
 
 static void
-hotplug_modem (GDBusObjectManager * mm,
-               GDBusObject * obj,
-               gpointer data)
+clear_manager (WpModemManager * self)
 {
-  WpModemManager *wpmm = WP_MODEM_MANAGER (data);
-  GDBusInterface *iface;
-
-  iface = g_dbus_object_get_interface (obj, "org.freedesktop.ModemManager1.Modem.Voice");
-  if (iface == NULL)
-    return;
-
-  g_dbus_proxy_call (G_DBUS_PROXY (iface),
-                     "ListCalls",
-                     g_variant_new ("()"),
-                     G_DBUS_CALL_FLAGS_NONE,
-                     -1,
-                     NULL,
-                     list_calls_done,
-                     wpmm);
-
-  wpmm->voice = g_list_prepend (wpmm->voice, iface);
-  g_signal_connect (iface, "g-signal", G_CALLBACK (on_voice_signal), wpmm);
-}
-
-static void
-coldplug_modem (gpointer elt, gpointer data)
-{
-  GDBusObject *obj = elt;
-  WpModemManager *wpmm = data;
-  GDBusInterface *iface;
-
-  iface = g_dbus_object_get_interface (obj, "org.freedesktop.ModemManager1.Modem.Voice");
-  if (iface == NULL)
-    return;
-
-  g_dbus_proxy_call (G_DBUS_PROXY (iface),
-                     "ListCalls",
-                     g_variant_new ("()"),
-                     G_DBUS_CALL_FLAGS_NONE,
-                     -1,
-                     NULL,
-                     list_calls_done,
-                     wpmm);
-
-  wpmm->voice = g_list_prepend (wpmm->voice, iface);
-  g_signal_connect (iface, "g-signal", G_CALLBACK (on_voice_signal), wpmm);
+  if (self->manager)
+    g_signal_handlers_disconnect_by_data (self->manager, self);
+  g_clear_object (&self->manager);
+  g_hash_table_remove_all (self->calls);
+  update_state (self);
 }
 
 static void
 on_modemmanager_get (GObject * obj, GAsyncResult * res, gpointer data)
 {
-  WpTransition *transition = WP_TRANSITION (data);
+  WpTransition *transition = NULL;
   g_autoptr (GError) err = NULL;
   WpModemManager *wpmm;
-  GList *modems;
+  g_autoptr (WpModemManager) reconnect = NULL;
+  g_autoptr (GDBusObjectManager) manager = NULL;
+  g_autoptr (GDBusConnection) conn = NULL;
+  static const gchar *events[] = {
+    "object-added", "object-removed", "interface-added", "interface-removed",
+    "notify::name-owner",
+  };
 
   if (WP_IS_TRANSITION (data)) {
     // from wp_modem_manager_enable
@@ -284,34 +254,42 @@ on_modemmanager_get (GObject * obj, GAsyncResult * res, gpointer data)
     wpmm = wp_transition_get_source_object (transition);
   } else {
     // from on_dbus_state_changed
-    transition = NULL;
-    wpmm = WP_MODEM_MANAGER (data);
+    wpmm = reconnect = WP_MODEM_MANAGER (data);
   }
 
-  wpmm->manager = g_dbus_object_manager_client_new_finish (res, &err);
-  if (wpmm->manager == NULL) {
+  manager = g_dbus_object_manager_client_new_finish (res, &err);
+  if (reconnect) {
+    if (wpmm->dbus)
+      g_object_get (wpmm->dbus, "connection", &conn, NULL);
+    if (!conn || (manager && conn != g_dbus_object_manager_client_get_connection (
+            G_DBUS_OBJECT_MANAGER_CLIENT (manager))))
+      return;
+  }
+  if (!manager) {
     g_prefix_error (&err, "Failed to connect to ModemManager: ");
     wp_warning_object (wpmm, "%s", err->message);
 
     if (transition) {
-      wp_transition_return_error (transition, g_steal_pointer (&err));
-
       /* the plugin is not enabled, so stop monitoring the dbus connection;
        * on the reconnect path the handler must stay connected */
       g_signal_handlers_disconnect_by_data (wpmm->dbus, wpmm);
       g_clear_object (&wpmm->dbus);
+      wp_transition_return_error (transition, g_steal_pointer (&err));
     }
 
     return;
   }
 
-  modems = g_dbus_object_manager_get_objects (wpmm->manager);
-  g_list_foreach (modems, coldplug_modem, wpmm);
-  g_list_free_full (g_steal_pointer (&modems), g_object_unref);
+  clear_manager (wpmm);
+  wpmm->manager = g_steal_pointer (&manager);
+  for (guint i = 0; i < G_N_ELEMENTS (events); i++)
+    g_signal_connect_object (wpmm->manager, events[i], G_CALLBACK (sync_calls),
+        wpmm, G_CONNECT_SWAPPED);
+  g_signal_connect_object (wpmm->manager, "interface-proxy-properties-changed",
+      G_CALLBACK (on_properties_changed), wpmm, 0);
+  sync_calls (wpmm);
 
-  g_signal_connect (wpmm->manager, "object-added", G_CALLBACK (hotplug_modem), wpmm);
-
-  if (WP_IS_TRANSITION (data))
+  if (transition)
     wp_object_update_features (WP_OBJECT (wpmm), WP_PLUGIN_FEATURE_ENABLED, 0);
 }
 
@@ -332,15 +310,12 @@ on_dbus_state_changed (GObject * dbus, GParamSpec * spec, gpointer data)
                                         "org.freedesktop.ModemManager1",
                                         "/org/freedesktop/ModemManager1",
                                         NULL, NULL, NULL, NULL,
-                                        on_modemmanager_get, wpmm);
+                                        on_modemmanager_get, g_object_ref (wpmm));
       break;
 
     case WP_DBUS_CONNECTION_STATE_CONNECTING:
     case WP_DBUS_CONNECTION_STATE_CLOSED:
-      g_list_free_full (g_steal_pointer (&wpmm->calls), g_object_unref);
-      g_list_free_full (g_steal_pointer (&wpmm->voice), g_object_unref);
-      g_clear_object (&wpmm->manager);
-      wpmm->n_calls = 0;
+      clear_manager (wpmm);
       break;
 
     default:
@@ -384,9 +359,9 @@ wp_modem_manager_disable (WpPlugin * self)
 {
   WpModemManager *wpmm = WP_MODEM_MANAGER (self);
 
-  g_list_free_full (g_steal_pointer (&wpmm->calls), g_object_unref);
-  g_list_free_full (g_steal_pointer (&wpmm->voice), g_object_unref);
-  g_clear_object (&wpmm->manager);
+  if (wpmm->dbus)
+    g_signal_handlers_disconnect_by_data (wpmm->dbus, wpmm);
+  clear_manager (wpmm);
   g_clear_object (&wpmm->dbus);
 }
 
@@ -394,6 +369,15 @@ static void
 wp_modem_manager_class_init (WpModemManagerClass * klass)
 {
   WpPluginClass *wpplugin_class = (WpPluginClass *) klass;
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->get_property = wp_modem_manager_get_property;
+  object_class->finalize = wp_modem_manager_finalize;
+  properties[PROP_IN_PROGRESS] = g_param_spec_boolean ("voice-call-in-progress",
+      NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_AUDIO_PATH] = g_param_spec_string ("voice-call-audio-path",
+      NULL, NULL, NULL, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  g_object_class_install_properties (object_class, N_PROPS, properties);
 
   wpplugin_class->enable = wp_modem_manager_enable;
   wpplugin_class->disable = wp_modem_manager_disable;

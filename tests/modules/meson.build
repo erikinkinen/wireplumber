@@ -5,6 +5,13 @@ common_env.set('G_TEST_BUILDDIR', meson.current_build_dir())
 
 if get_option('dbus-tests')
   test(
+    'modules/modem-manager',
+    executable('test-modem-manager', 'modem-manager.c',
+        dependencies: common_deps),
+    env: common_env,
+  )
+
+  test(
     'modules/dbus-connection',
     executable('test-dbus-connection', 'dbus-connection.c',
         dependencies: common_deps),
