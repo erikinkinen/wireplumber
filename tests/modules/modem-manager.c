@@ -94,8 +94,12 @@ expect (WpPlugin * mm, gboolean in_progress, const gchar * audio_path)
   for (;;) {
     g_object_get (mm, "voice-call-in-progress", &current,
         "voice-call-audio-path", &path, NULL);
-    if (current == in_progress && g_strcmp0 (path, audio_path) == 0)
+    if (current == in_progress && g_strcmp0 (path, audio_path) == 0) {
+      g_autoptr (GObject) token = NULL;
+      g_object_get (mm, "voice-call-session", &token, NULL);
+      g_assert_true ((token != NULL) == (audio_path != NULL));
       break;
+    }
     g_clear_pointer (&path, g_free);
     g_main_context_iteration (NULL, TRUE);
   }
@@ -120,6 +124,10 @@ test_calls (void)
   g_autoptr (WpSpaJson) args = wp_spa_json_new_from_string (
       "{ plugin.name = system-dbus-connection }");
   guint owner, starts = 0, stops = 0;
+  g_autoptr (GObject) initial = NULL;
+  g_autoptr (GObject) resumed = NULL;
+  g_autoptr (GObject) replaced = NULL;
+  gboolean setup;
   const gchar *paths[] = { FIRST, SECOND, NULL };
 
   g_test_dbus_up (bus);
@@ -143,6 +151,10 @@ test_calls (void)
   mm = wp_plugin_find (core, "modem-manager");
   g_assert_nonnull (mm);
   expect (mm, TRUE, "ip");
+  g_object_get (mm, "voice-call-session", &initial,
+      "voice-call-observed-setup", &setup, NULL);
+  g_assert_nonnull (initial);
+  g_assert_false (setup);
   g_signal_connect_swapped (mm, "voice-call-start", G_CALLBACK (count_signal),
       &starts);
   g_signal_connect_swapped (mm, "voice-call-stop", G_CALLBACK (count_signal),
@@ -156,6 +168,9 @@ test_calls (void)
   change (conn, FIRST, CALL, "AudioPath", g_variant_new_string ("modem"));
   expect (mm, TRUE, "modem");
 
+  g_object_get (mm, "voice-call-session", &resumed, NULL);
+  g_assert_true (initial == resumed);
+
   /* A provider may withdraw before the native call starts dialing. */
   change (conn, FIRST, CALL, "State", g_variant_new_int32 (0));
   expect (mm, FALSE, NULL);
@@ -165,6 +180,9 @@ test_calls (void)
   expect (mm, TRUE, NULL);
   change (conn, FIRST, CALL, "State", g_variant_new_int32 (4));
   expect (mm, TRUE, "modem");
+
+  g_object_get (mm, "voice-call-observed-setup", &setup, NULL);
+  g_assert_true (setup);
 
   /* The second call has no AudioPath. Ensure both calls have actually
    * loaded by holding the first and requiring the second to stay active. */
@@ -187,6 +205,11 @@ test_calls (void)
   expect (mm, FALSE, NULL);
   owner = g_bus_own_name_on_connection (conn, MM, 0, NULL, NULL, NULL, NULL);
   expect (mm, TRUE, "ip");
+  g_object_get (mm, "voice-call-session", &replaced,
+      "voice-call-observed-setup", &setup, NULL);
+  g_assert_nonnull (replaced);
+  g_assert_true (initial != replaced);
+  g_assert_false (setup);
   g_bus_unown_name (owner);
   expect (mm, FALSE, NULL);
   g_assert_cmpuint (starts, ==, 5);

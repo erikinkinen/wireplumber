@@ -22,6 +22,8 @@ struct _WpModemManager {
   GHashTable *calls;
   gboolean in_progress;
   gchar *audio_path;
+  GObject *session;
+  gboolean observed_setup;
 };
 
 enum {
@@ -34,7 +36,11 @@ enum {
 enum MMCallState {
   MM_CALL_STATE_DIALING     = 1,
   MM_CALL_STATE_RINGING_OUT = 2,
+  MM_CALL_STATE_RINGING_IN  = 3,
   MM_CALL_STATE_ACTIVE      = 4,
+  MM_CALL_STATE_HELD        = 5,
+  MM_CALL_STATE_WAITING     = 6,
+  MM_CALL_STATE_TERMINATED  = 7,
 };
 
 static guint signals[N_SIGNALS];
@@ -51,6 +57,8 @@ enum {
   PROP_0,
   PROP_IN_PROGRESS,
   PROP_AUDIO_PATH,
+  PROP_SESSION,
+  PROP_OBSERVED_SETUP,
   N_PROPS,
 };
 
@@ -68,6 +76,7 @@ wp_modem_manager_finalize (GObject * object)
 {
   WpModemManager *self = WP_MODEM_MANAGER (object);
   g_hash_table_unref (self->calls);
+  g_clear_object (&self->session);
   g_free (self->audio_path);
   G_OBJECT_CLASS (wp_modem_manager_parent_class)->finalize (object);
 }
@@ -85,6 +94,12 @@ wp_modem_manager_get_property (GObject * object, guint id, GValue * value,
     case PROP_AUDIO_PATH:
       g_value_set_string (value, self->audio_path);
       break;
+    case PROP_SESSION:
+      g_value_set_object (value, self->session);
+      break;
+    case PROP_OBSERVED_SETUP:
+      g_value_set_boolean (value, self->observed_setup);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, id, pspec);
   }
@@ -101,6 +116,8 @@ update_state (WpModemManager * self)
   gboolean in_progress = FALSE, complete = TRUE;
   g_autoptr (GVariant) path = NULL;
   const gchar *audio_path = NULL;
+  GObject *session = NULL;
+  gboolean observed_setup = FALSE;
 
   g_hash_table_iter_init (&iter, self->calls);
   while (g_hash_table_iter_next (&iter, NULL, &call)) {
@@ -112,12 +129,36 @@ update_state (WpModemManager * self)
 
     switch (g_variant_get_int32 (state)) {
       case MM_CALL_STATE_ACTIVE:
-        if (++active == 1)
+        if (++active == 1) {
           path = g_dbus_proxy_get_cached_property (call, "AudioPath");
-        G_GNUC_FALLTHROUGH;
+          /* The opaque token follows this proxy across hold and resume.
+           * Do not pass D-Bus identifiers or call properties to consumers. */
+          session = g_object_get_data (call, "wp-active-session");
+          if (!session) {
+            session = g_object_new (G_TYPE_OBJECT, NULL);
+            g_object_set_data_full (call, "wp-active-session", session,
+                g_object_unref);
+          }
+          observed_setup = g_object_get_data (call, "wp-observed-setup") != NULL;
+        }
+        in_progress = TRUE;
+        break;
       case MM_CALL_STATE_DIALING:
       case MM_CALL_STATE_RINGING_OUT:
         in_progress = TRUE;
+        G_GNUC_FALLTHROUGH;
+      case MM_CALL_STATE_RINGING_IN:
+      case MM_CALL_STATE_WAITING:
+        g_object_set_data (call, "wp-observed-setup", GINT_TO_POINTER (1));
+        break;
+      case MM_CALL_STATE_TERMINATED:
+        g_object_set_data (call, "wp-active-session", NULL);
+        g_object_set_data (call, "wp-observed-setup", NULL);
+        break;
+      case MM_CALL_STATE_HELD:
+        break;
+      default:
+        complete = FALSE;
         break;
     }
   }
@@ -126,7 +167,18 @@ update_state (WpModemManager * self)
       g_variant_is_of_type (path, G_VARIANT_TYPE_STRING))
     audio_path = g_variant_get_string (path, NULL);
 
+  if (!audio_path || !*audio_path) {
+    session = NULL;
+    observed_setup = FALSE;
+  }
+
   g_object_freeze_notify (G_OBJECT (self));
+  if (g_set_object (&self->session, session))
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SESSION]);
+  if (self->observed_setup != observed_setup) {
+    self->observed_setup = observed_setup;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_OBSERVED_SETUP]);
+  }
   if (g_strcmp0 (self->audio_path, audio_path)) {
     g_free (self->audio_path);
     self->audio_path = g_strdup (audio_path);
@@ -377,6 +429,11 @@ wp_modem_manager_class_init (WpModemManagerClass * klass)
       NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   properties[PROP_AUDIO_PATH] = g_param_spec_string ("voice-call-audio-path",
       NULL, NULL, NULL, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_SESSION] = g_param_spec_object ("voice-call-session",
+      NULL, NULL, G_TYPE_OBJECT, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_OBSERVED_SETUP] = g_param_spec_boolean (
+      "voice-call-observed-setup", NULL, NULL, FALSE,
+      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties (object_class, N_PROPS, properties);
 
   wpplugin_class->enable = wp_modem_manager_enable;
