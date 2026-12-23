@@ -13,6 +13,7 @@
 
 cutils = require ("common-utils")
 dutils = require ("device-utils")
+putils = require ("profile-utils")
 log = Log.open_topic ("s-device")
 
 -- finish activation once the state is loaded
@@ -110,6 +111,7 @@ find_stored_profile_hook = SimpleEventHook {
       for p in device:iterate_params ("EnumProfile") do
         local profile = cutils.parseParam (p, "EnumProfile")
         if profile.name == profile_name and profile.available ~= "no" and
+            not putils.isVoiceCallProfile (device_props, profile) and
             (not dont_restore_off_profile or profile.index ~= 0) then
           selected_profile = profile
           break
@@ -139,7 +141,7 @@ store_user_selected_profile_hook = SimpleEventHook {
 
     for p in device:iterate_params ("Profile") do
       local profile = cutils.parseParam (p, "Profile")
-      if profile.save then
+      if profile.save and not putils.isVoiceCallProfile (device.properties, profile) then
         -- store only if this was a user-generated action (save == true)
         updateStoredProfile (device, profile)
       end

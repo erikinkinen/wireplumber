@@ -10,6 +10,13 @@ script_tester = executable('script-tester',
 )
 
 test(
+  'scripts/device/voice-call-profile',
+  script_tester,
+  args: ['script-tests', 'device/voice-call-profile.lua'],
+  env: common_env,
+)
+
+test(
   'scripts/linking/non-default-device-node',
   script_tester,
   args: ['script-tests', 'linking/non-default-device-node.lua'],

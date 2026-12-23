@@ -80,4 +80,38 @@ function putils.compareProfiles (a, b, scores)
   end
 end
 
+-- A configured call profile must not be restored as an ordinary media
+-- preference after a call ends or when the session manager restarts.
+function putils.isVoiceCallProfile (props, profile)
+  return profile.name == props["device.voice-call.profile.modem"] or
+      profile.name == props["device.voice-call.profile.ip"]
+end
+
+-- Devices without mappings retain the usual priority-based selection.
+-- On a mapped device never substitute the other path, even if it has
+-- higher priority or the requested profile is unavailable.
+function putils.findVoiceCallProfile (props, profiles, path)
+  local modem = props["device.voice-call.profile.modem"]
+  local ip = props["device.voice-call.profile.ip"]
+  local mapped = modem ~= nil or ip ~= nil
+  local target = (path == "modem" and modem) or (path == "ip" and ip)
+  local best, off
+
+  for _, profile in ipairs (profiles) do
+    if profile.available ~= "no" then
+      if mapped then
+        if profile.name == target then
+          return profile, mapped
+        elseif profile.name == "off" then
+          off = profile
+        end
+      elseif string.find (profile.name, "^Voice Call") and
+          (not best or best.priority < profile.priority) then
+        best = profile
+      end
+    end
+  end
+  return best or off, mapped
+end
+
 return putils

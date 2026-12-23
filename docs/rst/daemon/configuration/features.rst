@@ -161,6 +161,19 @@ Support components
    Integrates with ModemManager to track the state of voice calls, so that a
    "Voice Call" device profile can be selected while a call is in progress.
 
+   Devices with distinct hardware and host media paths can opt into
+   path selection with the ``device.voice-call.profile.modem`` and
+   ``device.voice-call.profile.ip`` device properties. Set these to exact
+   PipeWire profile names using the ALSA monitor rules. A profile name may
+   include a route suffix. Use a device with an available ``off`` profile.
+
+   This mode requires the experimental ModemManager ``Call.AudioPath``
+   property. During a call the device stays off until a single active
+   call has a known path and the corresponding profile is available.
+   The normal selection policy resumes when the call ends. It excludes
+   the mapped profiles from ordinary media selection. Devices without
+   either property retain priority-based voice profile selection.
+
    :requires: ``support.system-dbus``
 
 .. describe:: support.mpris

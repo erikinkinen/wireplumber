@@ -10,7 +10,7 @@
 
 cutils = require ("common-utils")
 log = Log.open_topic ("s-device")
-started = false
+putils = require ("profile-utils")
 
 alsa_devs_om = ObjectManager {
   Interest {
@@ -20,23 +20,30 @@ alsa_devs_om = ObjectManager {
 }
 
 mm = Plugin.find ("modem-manager")
-mm:connect ("voice-call-start", function ()
-  started = true
-  source = source or Plugin.find ("standard-event-source")
+local started = mm["voice-call-in-progress"]
+local path = mm["voice-call-audio-path"]
 
-  for device in alsa_devs_om:iterate () do
-    event = source:call ("push-event", "select-profile", device, nil)
+local function reselect ()
+  local current = mm["voice-call-in-progress"]
+  local media = mm["voice-call-audio-path"]
+  if started == current and path == media then
+    return
   end
-end)
 
-mm:connect ("voice-call-stop", function ()
-  started = false
-  source = source or Plugin.find ("standard-event-source")
-
+  local state_changed = started ~= current
+  started, path = current, media
+  local source = Plugin.find ("standard-event-source")
   for device in alsa_devs_om:iterate () do
-    event = source:call ("push-event", "select-profile", device, nil)
+    local props = device.properties
+    if state_changed or props["device.voice-call.profile.modem"] or
+        props["device.voice-call.profile.ip"] then
+      source:call ("push-event", "select-profile", device, nil)
+    end
   end
-end)
+end
+
+mm:connect ("notify::voice-call-in-progress", reselect)
+mm:connect ("notify::voice-call-audio-path", reselect)
 
 SimpleEventHook {
   name = "device/find-calling-profile",
@@ -59,17 +66,21 @@ SimpleEventHook {
     local device = event:get_subject ()
     local dev_name = device.properties["device.name"] or ""
 
+    local profiles = {}
     for p in device:iterate_params ("EnumProfile") do
       local profile = cutils.parseParam (p, "EnumProfile")
-      log:debug (device, string.format (
-          "Checking profile '%s': available == %s, priority == %d",
-          profile.name, profile.available, profile.priority))
-      local found = string.find (profile.name, "^Voice Call")
-      if profile.available ~= "no" and found ~= nil then
-        if (not selected_profile) or selected_profile.priority < profile.priority then
-          selected_profile = profile
-        end
+      if profile then
+        table.insert (profiles, profile)
       end
+    end
+
+    local mapped
+    selected_profile, mapped = putils.findVoiceCallProfile (
+        device.properties, profiles, path)
+    if mapped and not selected_profile then
+      log:warning (device, "No matching voice or off profile for " .. dev_name)
+      event:stop_processing ()
+      return
     end
 
     if selected_profile then

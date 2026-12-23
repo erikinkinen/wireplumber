@@ -49,6 +49,9 @@ SimpleEventHook {
 
     for p in device:iterate_params ("EnumProfile") do
       profile = cutils.parseParam (p, "EnumProfile")
+      if profile and putils.isVoiceCallProfile (device.properties, profile) then
+        goto next_profile
+      end
       if profile and profile.name == profile_prop and profile.available ~= "no" then
         selected_profile = profile
         goto profile_set
@@ -67,6 +70,7 @@ SimpleEventHook {
           end
         end
       end
+      ::next_profile::
     end
 
     if best_profile ~= nil then

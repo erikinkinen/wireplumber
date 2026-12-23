@@ -8,6 +8,7 @@
 -- defined in the "device.profile.priority.rules" section of the configuration.
 
 cutils = require ("common-utils")
+putils = require ("profile-utils")
 log = Log.open_topic ("s-device")
 
 config = {}
@@ -81,7 +82,8 @@ SimpleEventHook {
       for p in device:iterate_params("EnumProfile") do
         local device_profile = cutils.parseParam(p, "EnumProfile")
         if device_profile and device_profile.name == priority_profile and
-            device_profile.available ~= "no" then
+            device_profile.available ~= "no" and
+            not putils.isVoiceCallProfile (device.properties, device_profile) then
           selected_profile = device_profile
           goto profile_set
         end
