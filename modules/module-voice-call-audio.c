@@ -1,0 +1,487 @@
+/* WirePlumber
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <gio/gio.h>
+#include <wp/wp.h>
+#include "voice-call-policy.h"
+#include "call-audio-bus.h"
+#include "dbus-connection-state.h"
+
+WP_DEFINE_LOCAL_LOG_TOPIC ("m-voice-call-audio")
+
+#define WP_TYPE_VOICE_CALL_AUDIO (wp_voice_call_audio_get_type ())
+G_DECLARE_FINAL_TYPE (WpVoiceCallAudio, wp_voice_call_audio,
+    WP, VOICE_CALL_AUDIO, WpPlugin)
+
+enum { PROP_ZERO, PROP_DEVICE, PROP_PROFILE, N_PROPS };
+static GParamSpec *properties[N_PROPS];
+
+struct _WpVoiceCallAudio {
+  WpPlugin parent;
+  WpPlugin *mm;
+  WpPlugin *dbus;
+  WpObjectManager *om;
+  WpProperties *args;
+  const gchar *device;
+  const gchar *profiles[WP_VOICE_CALL_N_ROUTES];
+  WpVoiceCallMixerConfig config;
+  CallAudioBus *bus;
+  CallAudioRequest *pending;
+  CallPolicy policy;
+  GSource *timer;
+  gint generation;
+  gboolean running, closing, enabled, faulted;
+  gboolean mute_unverified;
+  GMutex io;
+};
+
+G_DEFINE_TYPE (WpVoiceCallAudio, wp_voice_call_audio, WP_TYPE_PLUGIN)
+
+typedef struct {
+  gint generation;
+  CallAction action;
+  WpVoiceCallRoute target;
+  WpVoiceCallMixerState state;
+} MixerJob;
+
+static void check_now (WpVoiceCallAudio *self);
+static void submit (WpVoiceCallAudio *self, CallAction action);
+
+static void
+reply (WpVoiceCallAudio *self, const gchar *result)
+{
+  if (self->pending)
+    call_audio_request_complete (g_steal_pointer (&self->pending), result);
+}
+
+static void
+notify_profile (WpVoiceCallAudio *self)
+{
+  g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_PROFILE]);
+}
+
+static void
+reset (gpointer data)
+{
+  WpVoiceCallAudio *self = data;
+  CallPolicy *p = &self->policy;
+
+  reply (self, NULL);
+  call_policy_reset (p);
+  g_atomic_int_inc (&self->generation);
+  if (!p->session && !self->running)
+    return;
+  self->closing = TRUE;
+  p->mixer_known = FALSE;
+  check_now (self);
+}
+
+/* Read the actual selected profile. Neither a requested profile nor
+ * the availability of an output port confirms that it is active. */
+static void
+read_profile (WpVoiceCallAudio *self)
+{
+  CallPolicy *p = &self->policy;
+  g_autoptr (WpIterator) it = NULL;
+  g_autoptr (WpPipewireObject) card = NULL;
+  g_auto (GValue) val = G_VALUE_INIT;
+  const gchar *name = NULL;
+
+  p->profile_known = FALSE;
+  if (!self->om || wp_object_manager_get_n_objects (self->om) != 1)
+    return;
+  card = wp_object_manager_lookup (self->om, WP_TYPE_DEVICE, NULL);
+  if (!card)
+    return;
+  it = wp_pipewire_object_enum_params_sync (card, "Profile", NULL);
+  if (!it || !wp_iterator_next (it, &val) ||
+      !wp_spa_pod_get_object (g_value_get_boxed (&val), NULL,
+          "name", "s", &name, NULL) || !name)
+    return;
+
+  p->profile = WP_VOICE_CALL_ROUTE_OFF;
+  for (guint i = 1; i < WP_VOICE_CALL_N_ROUTES; i++)
+    if (g_str_equal (name, self->profiles[i]))
+      p->profile = i;
+  g_value_unset (&val);
+  p->profile_known = !wp_iterator_next (it, &val);
+}
+
+/* A departing call has no polling timer. Complete bounded mute retries in
+ * the worker, even if the session has already been removed. */
+static int
+mute_capture (WpVoiceCallAudio *self, WpVoiceCallMixerState *state)
+{
+  int result;
+
+  for (guint attempt = 0; attempt < 3; attempt++) {
+    if (attempt)
+      g_usleep (25 * 1000);
+    result = wp_voice_call_mixer_set_capture (&self->config,
+        WP_VOICE_CALL_ROUTE_OFF, FALSE, state);
+    if (result == 0)
+      break;
+  }
+  return result;
+}
+
+/* One worker operation per controller. A call or owner change invalidates
+ * pending work. A write that raced teardown is followed by a forced mute. */
+static void
+worker (GTask *task, gpointer object, gpointer data, GCancellable *cancel)
+{
+  WpVoiceCallAudio *self = object;
+  MixerJob *job = data;
+  int result;
+  g_autoptr (GMutexLocker) lock = g_mutex_locker_new (&self->io);
+
+  if (job->action == CALL_CLOSE)
+    result = mute_capture (self, &job->state);
+  else if (job->action != CALL_OPEN)
+    result = wp_voice_call_mixer_read (&self->config, &job->state);
+  else if (job->generation != g_atomic_int_get (&self->generation))
+    result = -ECANCELED;
+  else {
+    result = wp_voice_call_mixer_set_capture (&self->config, job->target,
+        TRUE, &job->state);
+    if (job->generation != g_atomic_int_get (&self->generation)) {
+      mute_capture (self, &job->state);
+      result = -ECANCELED;
+    }
+  }
+  g_task_return_int (task, result);
+}
+
+static void
+done (GObject *object, GAsyncResult *res, gpointer data)
+{
+  WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (object);
+  MixerJob *job = g_task_get_task_data (G_TASK (res));
+  CallPolicy *p = &self->policy;
+  int result = g_task_propagate_int (G_TASK (res), NULL);
+
+  self->running = FALSE;
+  if (job->generation != g_atomic_int_get (&self->generation)) {
+    check_now (self);
+    return;
+  }
+  if (job->action == CALL_CLOSE) {
+    self->closing = FALSE;
+    self->mute_unverified = result < 0;
+    if (self->mute_unverified)
+      wp_warning_object (self, "Could not verify capture shutdown");
+  }
+  if (result < 0) {
+    self->faulted = TRUE;
+    p->mixer_known = FALSE;
+    call_policy_reset (p);
+    p->target = WP_VOICE_CALL_ROUTE_OFF;
+    notify_profile (self);
+    reply (self, NULL);
+    if (job->action != CALL_CLOSE)
+      submit (self, CALL_CLOSE);
+    return;
+  }
+  if (!self->enabled || self->faulted || !p->session)
+    return;
+  p->mixer = job->state;
+  p->mixer_known = TRUE;
+  read_profile (self);
+  switch (call_policy_next (p)) {
+    case CALL_CLOSE:
+      submit (self, CALL_CLOSE);
+      break;
+    case CALL_SELECT:
+      notify_profile (self);
+      break;
+    case CALL_OPEN:
+      submit (self, CALL_OPEN);
+      break;
+    case CALL_SETTLED:
+      reply (self, call_policy_status (p));
+      break;
+    case CALL_WAIT:
+      break;
+  }
+}
+
+static void
+submit (WpVoiceCallAudio *self, CallAction action)
+{
+  g_autoptr (GTask) task = g_task_new (self, NULL, done, NULL);
+  MixerJob *job = g_new0 (MixerJob, 1);
+
+  g_assert (!self->running);
+  self->running = TRUE;
+  job->generation = g_atomic_int_get (&self->generation);
+  job->action = action;
+  job->target = self->policy.target;
+  g_task_set_task_data (task, job, g_free);
+  g_task_run_in_thread (task, worker);
+}
+
+static void
+check_now (WpVoiceCallAudio *self)
+{
+  if (!self->enabled || self->running)
+    return;
+  if (self->closing)
+    submit (self, CALL_CLOSE);
+  else if (self->enabled && !self->faulted && self->policy.session)
+    submit (self, CALL_WAIT);
+}
+
+static gboolean
+tick (gpointer data)
+{
+  check_now (data);
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+request (CallAudioRequest *req, const gchar *cmd, gpointer data)
+{
+  WpVoiceCallAudio *self = data;
+  CallPolicy *p = &self->policy;
+
+  if (g_str_equal (cmd, "status")) {
+    call_audio_request_complete (req, self->closing || self->mute_unverified ?
+        NULL : call_policy_status (p));
+    return;
+  }
+  if (self->pending || self->closing || self->faulted || !call_policy_request (p, cmd)) {
+    call_audio_request_complete (req, NULL);
+    return;
+  }
+  self->pending = req;
+  if (g_str_equal (cmd, "mute")) {
+    g_atomic_int_inc (&self->generation);
+    self->closing = TRUE;
+  }
+  check_now (self);
+}
+
+static void
+set_call (WpVoiceCallAudio *self, gboolean active, GObject *session, gboolean setup)
+{
+  if (self->policy.session != session) {
+    g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
+
+    reply (self, NULL);
+    g_atomic_int_inc (&self->generation);
+    self->closing = TRUE;
+    self->faulted = FALSE;
+    if (self->timer) {
+      g_source_destroy (self->timer);
+      g_clear_pointer (&self->timer, g_source_unref);
+    }
+    if (session)
+      wp_context_timeout_add (WP_CONTEXT (wp_core_get_main_context (core)),
+          &self->timer, 200, tick, self, NULL);
+    call_policy_session (&self->policy, active, session, setup);
+    notify_profile (self);
+    check_now (self);
+  } else
+    self->policy.in_progress = active;
+}
+
+static void
+on_call (WpVoiceCallAudio *self)
+{
+  g_autoptr (GObject) session = NULL;
+  g_autofree gchar *path = NULL;
+  gboolean active, setup;
+
+  g_object_get (self->mm, "voice-call-in-progress", &active,
+      "voice-call-session", &session, "voice-call-observed-setup", &setup,
+      "voice-call-audio-path", &path, NULL);
+  if (!active || g_strcmp0 (path, "modem"))
+    g_clear_object (&session);
+
+  set_call (self, active, session, setup);
+}
+
+static void
+on_bus (WpVoiceCallAudio *self)
+{
+  g_autoptr (GDBusConnection) connection = NULL;
+  g_autoptr (GError) error = NULL;
+
+  WpDBusConnectionState state;
+
+  call_audio_bus_free (g_steal_pointer (&self->bus));
+  g_object_get (self->dbus, "state", &state, "connection", &connection, NULL);
+  if (state != WP_DBUS_CONNECTION_STATE_CONNECTED || !connection)
+    return;
+  self->bus = call_audio_bus_new (connection, request, reset, self, &error);
+  if (!self->bus)
+    wp_warning_object (self, "Cannot register call controls: %s", error->message);
+}
+
+static void
+enable (WpPlugin *plugin, WpTransition *transition)
+{
+  WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (plugin);
+  g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
+
+  self->mm = wp_plugin_find (core, "modem-manager");
+  self->dbus = wp_plugin_find (core, "dbus-connection");
+  if (!self->mm || !self->dbus || !g_object_class_find_property (
+          G_OBJECT_GET_CLASS (self->mm), "voice-call-session")) {
+    g_clear_object (&self->mm);
+    g_clear_object (&self->dbus);
+    wp_transition_return_error (transition, g_error_new_literal (
+        WP_DOMAIN_LIBRARY, WP_LIBRARY_ERROR_INVARIANT,
+        "Call tracking and a session bus are required"));
+    return;
+  }
+  self->om = wp_object_manager_new (core);
+  wp_object_manager_add_interest (self->om, WP_TYPE_DEVICE,
+      WP_CONSTRAINT_TYPE_PW_PROPERTY, "device.name", "=s", self->device,
+      WP_CONSTRAINT_TYPE_PW_PROPERTY, "device.api", "=s", "alsa", NULL);
+  wp_object_manager_request_object_features (self->om, WP_TYPE_DEVICE,
+      WP_PIPEWIRE_OBJECT_FEATURES_MINIMAL | WP_PIPEWIRE_OBJECT_FEATURE_PARAM_PROFILE);
+  wp_object_activate (WP_OBJECT (self->om),
+      WP_OBJECT_MANAGER_FEATURE_INSTALLED, NULL, NULL, NULL);
+  self->enabled = TRUE;
+  g_signal_connect_object (self->mm, "notify::voice-call-in-progress",
+      G_CALLBACK (on_call), self, G_CONNECT_SWAPPED);
+  g_signal_connect_object (self->mm, "notify::voice-call-session",
+      G_CALLBACK (on_call), self, G_CONNECT_SWAPPED);
+  g_signal_connect_object (self->mm, "notify::voice-call-audio-path",
+      G_CALLBACK (on_call), self, G_CONNECT_SWAPPED);
+  g_signal_connect_object (self->dbus, "notify::state",
+      G_CALLBACK (on_bus), self, G_CONNECT_SWAPPED);
+  on_bus (self);
+  on_call (self);
+  wp_object_update_features (WP_OBJECT (self), WP_PLUGIN_FEATURE_ENABLED, 0);
+}
+
+static void
+disable (WpPlugin *plugin)
+{
+  WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (plugin);
+  self->enabled = FALSE;
+  if (self->timer) {
+    g_source_destroy (self->timer);
+    g_clear_pointer (&self->timer, g_source_unref);
+  }
+  if (self->mm)
+    g_signal_handlers_disconnect_by_data (self->mm, self);
+  if (self->dbus)
+    g_signal_handlers_disconnect_by_data (self->dbus, self);
+  call_audio_bus_free (g_steal_pointer (&self->bus));
+  reply (self, NULL);
+  g_atomic_int_inc (&self->generation);
+  if (self->closing || self->running || self->policy.session || self->mute_unverified) {
+    WpVoiceCallMixerState state;
+    g_autoptr (GMutexLocker) lock = g_mutex_locker_new (&self->io);
+    /* There may be no further iterations of the main loop. Drain an
+     * outstanding write and close TX before returning from disable. */
+    self->mute_unverified = mute_capture (self, &state) < 0;
+    if (self->mute_unverified)
+      wp_warning_object (self, "Could not verify capture shutdown");
+  }
+  self->closing = FALSE;
+  call_policy_reset (&self->policy);
+  call_policy_session (&self->policy, FALSE, NULL, FALSE);
+  g_clear_object (&self->om);
+  g_clear_object (&self->mm);
+  g_clear_object (&self->dbus);
+  wp_object_update_features (WP_OBJECT (self), 0, WP_PLUGIN_FEATURE_ENABLED);
+}
+
+static void
+finalize (GObject *object)
+{
+  WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (object);
+  g_mutex_clear (&self->io);
+  g_clear_pointer (&self->args, wp_properties_unref);
+  G_OBJECT_CLASS (wp_voice_call_audio_parent_class)->finalize (object);
+}
+
+static void
+get_property (GObject *object, guint prop, GValue *value, GParamSpec *pspec)
+{
+  WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (object);
+  switch (prop) {
+    case PROP_DEVICE:
+      g_value_set_string (value, self->device);
+      break;
+    case PROP_PROFILE:
+      g_value_set_string (value, self->profiles[self->policy.target]);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop, pspec);
+  }
+}
+
+static void
+wp_voice_call_audio_class_init (WpVoiceCallAudioClass *klass)
+{
+  WpPluginClass *plugin = WP_PLUGIN_CLASS (klass);
+  GObjectClass *object = G_OBJECT_CLASS (klass);
+  plugin->enable = enable;
+  plugin->disable = disable;
+  object->get_property = get_property;
+  object->finalize = finalize;
+  properties[PROP_DEVICE] = g_param_spec_string ("device-name", NULL,
+      NULL, NULL, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_PROFILE] = g_param_spec_string ("target-profile", NULL,
+      NULL, "off", G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  g_object_class_install_properties (object, N_PROPS, properties);
+}
+
+static void
+wp_voice_call_audio_init (WpVoiceCallAudio *self)
+{
+  g_mutex_init (&self->io);
+}
+
+WP_PLUGIN_EXPORT WpPlugin *
+wireplumber__module_init (WpCore *core, WpSpaJson *json, GError **err)
+{
+  g_autoptr (WpVoiceCallAudio) self = g_object_new (WP_TYPE_VOICE_CALL_AUDIO,
+      "name", "voice-call-audio", "core", core, NULL);
+  g_autofree gchar *str = json ? wp_spa_json_to_string (json) : NULL;
+  WpVoiceCallMixerConfig *c = &self->config;
+
+  self->args = str ? wp_properties_new_string (str) : wp_properties_new_empty ();
+#define REQUIRE(key,field) G_STMT_START { \
+    field = wp_properties_get (self->args, key); \
+    if (!field || !*field) { \
+      g_set_error_literal (err, WP_DOMAIN_LIBRARY, WP_LIBRARY_ERROR_INVARIANT, \
+          "Missing call audio option " key); \
+      return NULL; \
+    } \
+  } G_STMT_END
+  REQUIRE ("device.name", self->device);
+  REQUIRE ("alsa.card.id", c->card_id);
+  REQUIRE ("alsa.card.name", c->card_name);
+  REQUIRE ("route", c->route);
+  REQUIRE ("jack", c->headphone);
+  REQUIRE ("mic-jack", c->microphone);
+  REQUIRE ("capture", c->capture);
+  REQUIRE ("capture-afe", c->afe_capture);
+  REQUIRE ("route.off", c->routes[0]);
+  REQUIRE ("route.earpiece", c->routes[1]);
+  REQUIRE ("route.headset", c->routes[2]);
+  REQUIRE ("route.speaker", c->routes[3]);
+  self->profiles[0] = "off";
+  REQUIRE ("profile.earpiece", self->profiles[1]);
+  REQUIRE ("profile.headset", self->profiles[2]);
+  REQUIRE ("profile.speaker", self->profiles[3]);
+#undef REQUIRE
+  for (guint i = 0; i < WP_VOICE_CALL_N_ROUTES; i++)
+    for (guint j = 0; j < i; j++)
+      if (g_str_equal (self->profiles[i], self->profiles[j]) ||
+          g_str_equal (c->routes[i], c->routes[j])) {
+        g_set_error_literal (err, WP_DOMAIN_LIBRARY, WP_LIBRARY_ERROR_INVARIANT,
+            "Expected distinct profiles and route values");
+        return NULL;
+      }
+
+  return WP_PLUGIN (g_steal_pointer (&self));
+}

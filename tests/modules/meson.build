@@ -32,3 +32,20 @@ test(
     dependencies: common_deps),
   env: common_env,
 )
+
+if alsa_call_dep.found()
+  call_tests = ['voice-call-policy', 'voice-call-mixer']
+  if get_option('dbus-tests')
+    call_tests += ['call-audio-bus']
+  endif
+  foreach name : call_tests
+    args = name == 'voice-call-mixer' ? ['-Wl,--wrap=snd_ctl_open'] : []
+    test('modules/' + name,
+      executable('test-' + name, name + '.c', '../../modules/' + name + '.c',
+        include_directories: include_directories('../../modules'),
+        dependencies: common_deps + [alsa_call_dep],
+        link_args: args),
+      env: common_env,
+    )
+  endforeach
+endif

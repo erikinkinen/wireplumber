@@ -37,3 +37,6 @@ option('tests', type : 'boolean', value : true,
        description : 'Build the test suite')
 option('dbus-tests', type : 'boolean', value : true,
        description: 'Enable running tests that need a dbus-daemon')
+
+option('voice-call-audio', type : 'feature', value : 'disabled',
+       description : 'Control hostless voice call profiles and capture')

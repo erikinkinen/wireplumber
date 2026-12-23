@@ -141,3 +141,19 @@ shared_library(
   install_dir : wireplumber_module_dir,
   dependencies : [wp_dep],
 )
+
+alsa_call_dep = dependency('alsa', required: get_option('voice-call-audio'))
+if alsa_call_dep.found()
+  shared_library(
+    'wireplumber-module-voice-call-audio',
+    [
+      'module-voice-call-audio.c',
+      'voice-call-policy.c',
+      'voice-call-mixer.c',
+      'call-audio-bus.c',
+    ],
+    install : true,
+    install_dir : wireplumber_module_dir,
+    dependencies : [wp_dep, alsa_call_dep],
+  )
+endif
