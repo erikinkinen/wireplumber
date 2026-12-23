@@ -20,8 +20,15 @@ alsa_devs_om = ObjectManager {
 }
 
 mm = Plugin.find ("modem-manager")
+local audio = Plugin.find ("voice-call-audio")
 local started = mm["voice-call-in-progress"]
 local path = mm["voice-call-audio-path"]
+
+local function matches (props)
+  local name = props["device.name"]
+  return audio and props["device.api"] == "alsa" and name and name ~= "" and
+      name == audio["device-name"] and putils.hasVoiceCallRoutes (props)
+end
 
 local function reselect ()
   local current = mm["voice-call-in-progress"]
@@ -36,7 +43,7 @@ local function reselect ()
   for device in alsa_devs_om:iterate () do
     local props = device.properties
     if state_changed or props["device.voice-call.profile.modem"] or
-        props["device.voice-call.profile.ip"] then
+        props["device.voice-call.profile.ip"] or putils.hasVoiceCallRoutes (props) then
       source:call ("push-event", "select-profile", device, nil)
     end
   end
@@ -44,6 +51,20 @@ end
 
 mm:connect ("notify::voice-call-in-progress", reselect)
 mm:connect ("notify::voice-call-audio-path", reselect)
+
+if audio then
+  audio:connect ("notify::target-profile", function ()
+    if not started or path ~= "modem" then
+      return
+    end
+    local source = Plugin.find ("standard-event-source")
+    for device in alsa_devs_om:iterate () do
+      if matches (device.properties) then
+        source:call ("push-event", "select-profile", device, nil)
+      end
+    end
+  end)
+end
 
 SimpleEventHook {
   name = "device/find-calling-profile",
@@ -74,9 +95,13 @@ SimpleEventHook {
       end
     end
 
+    local target
+    if path == "modem" and matches (device.properties) then
+      target = audio["target-profile"]
+    end
     local mapped
     selected_profile, mapped = putils.findVoiceCallProfile (
-        device.properties, profiles, path)
+        device.properties, profiles, path, target)
     if mapped and not selected_profile then
       log:warning (device, "No matching voice or off profile for " .. dev_name)
       event:stop_processing ()

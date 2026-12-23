@@ -34,3 +34,27 @@ assert (pick ({}, profiles, "ip") == other)
 other.available = "no"
 assert (pick ({}, { lower, other }, nil) == lower)
 assert (pick ({}, profiles, nil) == nil)
+
+-- A managed card requires its primary modem mapping and an exact target.
+local speaker = { name = "VoiceCall (Speaker)", priority = 101 }
+local headset = { name = "VoiceCall (Headset)", priority = 102 }
+ip.available = "yes"
+table.insert (profiles, speaker)
+table.insert (profiles, headset)
+props["device.voice-call.profile.modem.speaker"] = speaker.name
+assert (putils.isVoiceCallProfile (props, speaker))
+assert (pick (props, profiles, "modem") == off)
+assert (pick (props, profiles, "modem", "off") == off)
+assert (pick (props, profiles, "modem", modem.name) == modem)
+assert (pick (props, profiles, "modem", speaker.name) == speaker)
+assert (pick (props, profiles, "modem", headset.name) == off)
+assert (pick (props, profiles, "modem", ip.name) == off)
+assert (pick (props, profiles, "ip", speaker.name) == ip)
+props["device.voice-call.profile.modem.headset"] = headset.name
+assert (putils.isVoiceCallProfile (props, headset))
+assert (pick (props, profiles, "modem", headset.name) == headset)
+headset.available = "no"
+assert (pick (props, profiles, "modem", headset.name) == off)
+props["device.voice-call.profile.modem"] = nil
+props["device.voice-call.profile.ip"] = nil
+assert (pick (props, profiles, "modem", speaker.name) == off)
