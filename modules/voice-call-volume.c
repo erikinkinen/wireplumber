@@ -11,12 +11,15 @@
  * controls adjust that path without opening a stream on the sound card. */
 struct _CallVolume {
   WpNode *node;
+  WpObjectManager *nodes;
   WpEventDispatcher *dispatcher;
   WpEventHook *hook;
   GCancellable *cancel;
   GSource *settle;
   GSource *remute;
+  GSource *startup;
   CallVolumeChangedFunc changed;
+  CallVolumeReadyFunc ready_changed;
   gpointer data;
   gchar *name;
   guint max_level;
@@ -96,6 +99,67 @@ cancel_timer (GSource **timer)
   }
 }
 
+static void
+report_ready (CallVolume *self, gboolean ready)
+{
+  cancel_timer (&self->startup);
+  if (self->ready_changed)
+    self->ready_changed (ready, self->data);
+}
+
+/* A factory's creating proxy is distinct from the registry proxy. The
+ * former may stay bound when another client removes the published sink. */
+static void
+check_ready (CallVolume *self)
+{
+  g_autoptr (WpNode) node = NULL;
+  const gchar *serial;
+
+  if (!self->nodes || !self->ready || self->syncing)
+    return;
+  if (self->startup && !wp_object_manager_get_n_objects (self->nodes))
+    return;
+  serial = wp_pipewire_object_get_property (WP_PIPEWIRE_OBJECT (self->node),
+      "object.serial");
+  if (serial && wp_object_manager_get_n_objects (self->nodes) == 1)
+    node = wp_object_manager_lookup (self->nodes, WP_TYPE_NODE,
+        WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY, "object.serial", "=s", serial,
+        NULL);
+  if (!node || self->startup)
+    report_ready (self, node != NULL);
+}
+
+static gboolean
+startup_timeout (gpointer data)
+{
+  CallVolume *self = data;
+  g_clear_pointer (&self->startup, g_source_unref);
+  report_ready (self, FALSE);
+  return G_SOURCE_REMOVE;
+}
+
+void
+call_volume_watch_ready (CallVolume *self, CallVolumeReadyFunc callback)
+{
+  g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self->node));
+
+  self->ready_changed = callback;
+  if (!core) {
+    report_ready (self, FALSE);
+    return;
+  }
+  self->nodes = wp_object_manager_new (core);
+  wp_object_manager_add_interest (self->nodes, WP_TYPE_NODE,
+      WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY, "node.name", "=s", self->name,
+      NULL);
+  g_signal_connect_swapped (self->nodes, "objects-changed",
+      G_CALLBACK (check_ready), self);
+  wp_context_timeout_add (WP_CONTEXT (wp_core_get_main_context (core)),
+      &self->startup, 1000, startup_timeout, self, NULL);
+  wp_object_activate (WP_OBJECT (self->nodes),
+      WP_OBJECT_MANAGER_FEATURE_INSTALLED, NULL, NULL, NULL);
+}
+
 /* A volume-up key may unmute before it sets a positive volume. Keep the
  * modem silent at zero, but give the second property time to arrive before
  * correcting the mute icon. Never unmute on the client's behalf. */
@@ -164,6 +228,7 @@ params_changed (WpNode *node, const gchar *id, CallVolume *self)
      * with a new user request, so compare the settled state instead. */
     self->syncing = FALSE;
     cancel_timer (&self->settle);
+    check_ready (self);
     return;
   }
   if (gain > 0 || muted)
@@ -216,8 +281,10 @@ activated (WpNode *node, GAsyncResult *res, CallVolume *self)
     if (!read_props (self, &gain, &muted) || gain != target || muted != self->muted) {
       self->syncing = TRUE;
       write_props (self, target);
-    }
-  }
+    } else
+      check_ready (self);
+  } else if (self->node)
+    report_ready (self, FALSE);
   g_rc_box_release (self);
 }
 
@@ -336,6 +403,11 @@ call_volume_free (CallVolume *self)
     return;
   cancel_timer (&self->settle);
   cancel_timer (&self->remute);
+  cancel_timer (&self->startup);
+  if (self->nodes) {
+    g_signal_handlers_disconnect_by_data (self->nodes, self);
+    g_clear_object (&self->nodes);
+  }
   if (self->hook) {
     wp_event_dispatcher_unregister_hook (self->dispatcher, self->hook);
     g_clear_object (&self->hook);

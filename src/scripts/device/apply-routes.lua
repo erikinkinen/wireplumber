@@ -12,6 +12,21 @@
 
 dutils = require ("device-utils")
 log = Log.open_topic ("s-device")
+local cutils = require ("common-utils")
+
+-- An internal call endpoint can have a separate volume controller. Keep
+-- saved desktop gains out of this path, including any previous boost.
+local function ipCallVolume (device)
+  local props = device.properties
+  local volume = tonumber (props["device.voice-call.ip.sink-volume"])
+  local name = props["device.voice-call.profile.ip"]
+  if name and volume and volume >= 0 and volume <= 1 then
+    for param in device:iterate_params ("Profile") do
+      local profile = cutils.parseParam (param, "Profile")
+      if profile and profile.name == name then return volume end
+    end
+  end
+end
 
 AsyncEventHook {
   name = "device/apply-routes",
@@ -55,6 +70,11 @@ AsyncEventHook {
           -- ensure default values
           local is_input = (route_info.direction == "Input")
           props.mute = props.mute or false
+          local call_volume = not is_input and ipCallVolume (device)
+          if call_volume then
+            props.volume = nil
+            props.channelVolumes = { call_volume + 0.0 }
+          end
           props.channelVolumes = props.channelVolumes or {
             -- See if we have a per-device override
             (is_input and tonumber(device.properties["device.routes.default-source-volume"]))

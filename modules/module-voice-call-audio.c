@@ -16,7 +16,10 @@ WP_DEFINE_LOCAL_LOG_TOPIC ("m-voice-call-audio")
 G_DECLARE_FINAL_TYPE (WpVoiceCallAudio, wp_voice_call_audio,
     WP, VOICE_CALL_AUDIO, WpPlugin)
 
-enum { PROP_ZERO, PROP_DEVICE, PROP_PROFILE, N_PROPS };
+enum {
+  PROP_ZERO, PROP_DEVICE, PROP_PROFILE,
+  PROP_IP_READY, PROP_IP_STEPS, PROP_IP_LEVEL, PROP_IP_MUTED, N_PROPS
+};
 static GParamSpec *properties[N_PROPS];
 
 struct _WpVoiceCallAudio {
@@ -31,6 +34,10 @@ struct _WpVoiceCallAudio {
   CallVolume *volume;
   guint level;
   gboolean muted, volume_pending;
+  CallVolume *ip_volume;
+  GObject *ip_session;
+  guint ip_steps, ip_level;
+  gboolean ip_muted, ip_ready;
   CallAudioBus *bus;
   CallAudioRequest *pending;
   CallPolicy policy;
@@ -357,6 +364,61 @@ set_call (WpVoiceCallAudio *self, gboolean active, GObject *session, gboolean se
 }
 
 static void
+ip_changed (guint level, gboolean muted, gpointer data)
+{
+  WpVoiceCallAudio *self = data;
+
+  if (!self->ip_ready || level >= self->ip_steps)
+    return;
+
+  /* The observer reads both properties on either notification. */
+  g_object_freeze_notify (G_OBJECT (self));
+  if (self->ip_level != level) {
+    self->ip_level = level;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_LEVEL]);
+  }
+  if (self->ip_muted != muted) {
+    self->ip_muted = muted;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_MUTED]);
+  }
+  g_object_thaw_notify (G_OBJECT (self));
+}
+
+static void
+ip_ready_changed (gboolean ready, gpointer data)
+{
+  WpVoiceCallAudio *self = data;
+
+  /* Keep the same session token after failure. An unrelated notification
+   * must not recreate the slider and reopen the microphone. */
+  if (!ready)
+    g_clear_pointer (&self->ip_volume, call_volume_free);
+  if (self->ip_ready != ready) {
+    self->ip_ready = ready;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_READY]);
+  }
+}
+
+/* Software playback has no PCM2 mixer job. Keep its slider independent
+ * of any hardware shutdown still in flight during a path change. */
+static void
+set_ip_session (WpVoiceCallAudio *self, GObject *session)
+{
+  if (!self->ip_steps || self->ip_session == session)
+    return;
+
+  ip_ready_changed (FALSE, self);
+  g_set_object (&self->ip_session, session);
+  if (session) {
+    g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
+    self->ip_volume = call_volume_new (core, self->ip_steps - 1,
+        self->ip_level, self->ip_muted, ip_changed, self);
+    if (self->ip_volume)
+      call_volume_watch_ready (self->ip_volume, ip_ready_changed);
+  }
+}
+
+static void
 on_call (WpVoiceCallAudio *self)
 {
   g_autoptr (GObject) session = NULL;
@@ -366,10 +428,14 @@ on_call (WpVoiceCallAudio *self)
   g_object_get (self->mm, "voice-call-in-progress", &active,
       "voice-call-session", &session, "voice-call-observed-setup", &setup,
       "voice-call-audio-path", &path, NULL);
-  if (!active || g_strcmp0 (path, "modem"))
-    g_clear_object (&session);
-
-  set_call (self, active, session, setup);
+  if (active && session && g_strcmp0 (path, "ip") == 0) {
+    set_call (self, active, NULL, setup);
+    set_ip_session (self, session);
+  } else {
+    set_ip_session (self, NULL);
+    set_call (self, active,
+        active && g_strcmp0 (path, "modem") == 0 ? session : NULL, setup);
+  }
 }
 
 static void
@@ -433,6 +499,7 @@ disable (WpPlugin *plugin)
 {
   WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (plugin);
   self->enabled = FALSE;
+  set_ip_session (self, NULL);
   clear_volume (self);
   if (self->timer) {
     g_source_destroy (self->timer);
@@ -483,6 +550,18 @@ get_property (GObject *object, guint prop, GValue *value, GParamSpec *pspec)
     case PROP_PROFILE:
       g_value_set_string (value, self->profiles[self->policy.target]);
       break;
+    case PROP_IP_READY:
+      g_value_set_boolean (value, self->ip_ready);
+      break;
+    case PROP_IP_STEPS:
+      g_value_set_uint (value, self->ip_steps);
+      break;
+    case PROP_IP_LEVEL:
+      g_value_set_uint (value, self->ip_level);
+      break;
+    case PROP_IP_MUTED:
+      g_value_set_boolean (value, self->ip_muted);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop, pspec);
   }
@@ -501,6 +580,14 @@ wp_voice_call_audio_class_init (WpVoiceCallAudioClass *klass)
       NULL, NULL, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   properties[PROP_PROFILE] = g_param_spec_string ("target-profile", NULL,
       NULL, "off", G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_READY] = g_param_spec_boolean ("ip-volume-ready", NULL,
+      NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_STEPS] = g_param_spec_uint ("ip-volume-steps", NULL,
+      NULL, 0, 256, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_LEVEL] = g_param_spec_uint ("ip-volume-level", NULL,
+      NULL, 0, 255, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_MUTED] = g_param_spec_boolean ("ip-volume-muted", NULL,
+      NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties (object, N_PROPS, properties);
 }
 
@@ -519,6 +606,13 @@ wireplumber__module_init (WpCore *core, WpSpaJson *json, GError **err)
   WpVoiceCallMixerConfig *c = &self->config;
 
   self->args = str ? wp_properties_new_string (str) : wp_properties_new_empty ();
+  const gchar *steps = wp_properties_get (self->args, "ip.volume.steps");
+  if (steps) {
+    guint64 n;
+    if (!g_ascii_string_to_unsigned (steps, 10, 2, 256, &n, err))
+      return NULL;
+    self->ip_steps = n;
+  }
 #define REQUIRE(key,field) G_STMT_START { \
     field = wp_properties_get (self->args, key); \
     if (!field || !*field) { \
