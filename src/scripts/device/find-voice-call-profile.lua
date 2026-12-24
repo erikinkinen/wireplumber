@@ -29,7 +29,7 @@ local function matches (props, media)
   return audio and props["device.api"] == "alsa" and name and name ~= "" and
       name == audio["device-name"] and
       ((media == "modem" and putils.hasVoiceCallRoutes (props)) or
-       (media == "ip" and props["device.voice-call.profile.ip.speaker"]))
+       (media == "ip" and putils.hasIPVoiceCallProfile (props)))
 end
 
 local function reselect ()
@@ -45,8 +45,7 @@ local function reselect ()
   for device in alsa_devs_om:iterate () do
     local props = device.properties
     if state_changed or props["device.voice-call.profile.modem"] or
-        props["device.voice-call.profile.ip"] or
-        props["device.voice-call.profile.ip.speaker"] or
+        putils.hasIPVoiceCallProfile (props) or
         putils.hasVoiceCallRoutes (props) then
       source:call ("push-event", "select-profile", device, nil)
     end
@@ -72,9 +71,18 @@ if audio then
   audio:connect ("notify::target-profile", function ()
     reselect_route ("modem")
   end)
-  audio:connect ("notify::ip-speaker", function ()
-    reselect_route ("ip")
-  end)
+  -- One route change can notify several properties together.
+  local ip_route = putils.ipVoiceCallRoute (audio)
+  local function ip_route_changed ()
+    local route = putils.ipVoiceCallRoute (audio)
+    if route ~= ip_route then
+      ip_route = route
+      reselect_route ("ip")
+    end
+  end
+  audio:connect ("notify::ip-speaker", ip_route_changed)
+  audio:connect ("notify::ip-headset", ip_route_changed)
+  audio:connect ("notify::ip-route-available", ip_route_changed)
 end
 
 SimpleEventHook {
@@ -110,8 +118,13 @@ SimpleEventHook {
     if matches (device.properties, path) then
       if path == "modem" then
         target = audio["target-profile"]
-      elseif audio["ip-speaker"] then
-        target = device.properties["device.voice-call.profile.ip.speaker"]
+      else
+        local route = putils.ipVoiceCallRoute (audio)
+        if not route then
+          target = "off"
+        elseif route ~= "primary" then
+          target = device.properties["device.voice-call.profile.ip." .. route] or "off"
+        end
       end
     end
     local mapped

@@ -88,7 +88,8 @@ end
 
 local function ipProfile (props, name)
   return name == props["device.voice-call.profile.ip"] or
-      name == props["device.voice-call.profile.ip.speaker"]
+      name == props["device.voice-call.profile.ip.speaker"] or
+      name == props["device.voice-call.profile.ip.headset"]
 end
 
 -- A configured call profile must not be restored as an ordinary media
@@ -111,6 +112,24 @@ function putils.hasVoiceCallRoutes (props)
       props["device.voice-call.profile.modem.headset"] ~= nil
 end
 
+function putils.hasIPVoiceCallProfile (props)
+  return props["device.voice-call.profile.ip"] ~= nil or
+      props["device.voice-call.profile.ip.speaker"] ~= nil or
+      props["device.voice-call.profile.ip.headset"] ~= nil
+end
+
+-- The profile hook and link policy must agree even while the two jack
+-- sensors disagree. No route means that neither direction may run.
+function putils.ipVoiceCallRoute (audio)
+  if audio["ip-route-available"] == false or
+      (audio["ip-headset"] and audio["ip-speaker"]) then
+    return nil
+  end
+  if audio["ip-headset"] then return "headset" end
+  if audio["ip-speaker"] then return "speaker" end
+  return "primary"
+end
+
 -- Devices without mappings retain the usual priority-based selection.
 -- On a mapped device never substitute the other path, even if it has
 -- higher priority or the requested profile is unavailable.
@@ -118,13 +137,15 @@ function putils.findVoiceCallProfile (props, profiles, path, requested)
   local modem = props["device.voice-call.profile.modem"]
   local ip = props["device.voice-call.profile.ip"]
   local managed = putils.hasVoiceCallRoutes (props)
-  local ip_speaker = props["device.voice-call.profile.ip.speaker"]
-  local mapped = modem ~= nil or ip ~= nil or managed or ip_speaker ~= nil
+  local mapped = modem ~= nil or managed or putils.hasIPVoiceCallProfile (props)
   local target = "off"
   local best, off
 
   if path == "ip" then
-    local name = (requested == ip_speaker and ip_speaker) or ip
+    local name = ip
+    if requested and (requested == "off" or ipProfile (props, requested)) then
+      name = requested
+    end
     if putils.isIPVoiceCallProfile (props, name) then
       target = name
     end

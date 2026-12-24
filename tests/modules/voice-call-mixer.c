@@ -282,6 +282,25 @@ main (void)
   g_assert_false (card.enable || card.mute || card.raw || card.off);
   g_print ("PASS read-only snapshot, idle three-pole jack, reordered route labels\n");
 
+  /* IP calls need no MD1 controls. A partial jack is a real observation,
+   * while a missing or aliased mic control is an error. */
+  bad = config;
+  bad.route = bad.capture = bad.afe_capture = NULL;
+  for (guint bits = 0; bits < 4; bits++) {
+    reset (OK, OFF, !!(bits & 1), !!(bits & 2));
+    g_assert_cmpint (wp_voice_call_mixer_read_jack (&bad, &state), ==, 0);
+    g_assert_true (card.readonly && state.headphone == card.hp &&
+        state.microphone == card.mic);
+    g_assert_cmpuint (card.opens, ==, card.closes);
+  }
+  bad.microphone = bad.headphone;
+  g_assert_cmpint (wp_voice_call_mixer_read_jack (&bad, &state), <, 0);
+  bad.microphone = "Missing Mic Jack";
+  g_assert_cmpint (wp_voice_call_mixer_read_jack (&bad, &state), <, 0);
+  reset (WRONG_ID, OFF, TRUE, TRUE);
+  g_assert_cmpint (wp_voice_call_mixer_read_jack (&config, &state), <, 0);
+  g_print ("PASS jack-only reads, all combinations, control and card identity\n");
+
   for (guint route = 0; route < WP_VOICE_CALL_N_ROUTES; route++)
     for (guint want = 0; want < WP_VOICE_CALL_N_ROUTES; want++)
       for (guint flags = 0; flags < 4; flags++) {

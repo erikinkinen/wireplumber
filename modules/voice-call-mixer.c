@@ -189,20 +189,48 @@ volume_control (snd_ctl_t *ctl, const gchar *name, gboolean write,
 }
 
 static int
+read_jack (snd_ctl_t * ctl, const WpVoiceCallMixerConfig * c,
+    WpVoiceCallMixerState * state)
+{
+  const snd_ctl_elem_iface_t card = SND_CTL_ELEM_IFACE_CARD;
+  int res;
+
+  if (!g_strcmp0 (c->headphone, c->microphone))
+    return -EINVAL;
+  if ((res = read_switch (ctl, card, c->headphone, &state->headphone)) < 0)
+    return res;
+  return read_switch (ctl, card, c->microphone, &state->microphone);
+}
+
+int
+wp_voice_call_mixer_read_jack (const WpVoiceCallMixerConfig * config,
+    WpVoiceCallMixerState * state)
+{
+  snd_ctl_t *ctl;
+  int res;
+
+  if (!state)
+    return -EINVAL;
+  res = open_card (config, FALSE, &ctl);
+  if (res < 0)
+    return res;
+  res = read_jack (ctl, config, state);
+  snd_ctl_close (ctl);
+  return res;
+}
+
+static int
 read_state (snd_ctl_t * ctl, const WpVoiceCallMixerConfig * c,
     WpVoiceCallMixerState * state)
 {
   const snd_ctl_elem_iface_t mixer = SND_CTL_ELEM_IFACE_MIXER;
-  const snd_ctl_elem_iface_t card = SND_CTL_ELEM_IFACE_CARD;
   int res;
 
-  if (!g_strcmp0 (c->capture, c->afe_capture) ||
-      !g_strcmp0 (c->headphone, c->microphone))
+  if (!g_strcmp0 (c->capture, c->afe_capture))
     return -EINVAL;
   if ((res = read_switch (ctl, mixer, c->capture, &state->capture)) < 0 ||
       (res = read_switch (ctl, mixer, c->afe_capture, &state->afe_capture)) < 0 ||
-      (res = read_switch (ctl, card, c->headphone, &state->headphone)) < 0 ||
-      (res = read_switch (ctl, card, c->microphone, &state->microphone)) < 0)
+      (res = read_jack (ctl, c, state)) < 0)
     return res;
   /* A missing optional playback control, e.g. on an older kernel, must
    * never prevent microphone shutdown. */

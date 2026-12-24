@@ -8,6 +8,7 @@
 local args = ...
 
 args = args and args:parse ()
+local putils = require ("profile-utils")
 local mm = Plugin.find ("modem-manager")
 local audio = Plugin.find ("voice-call-audio")
 local log = Log.open_topic ("s-voice-call-links")
@@ -30,18 +31,25 @@ for i, db in ipairs (levels) do
   gains[i - 1] = 10 ^ (db / 20)
 end
 local endpoints = {}
-local roles = {"playback", "capture", "sink", "source"}
-if args.speakerPlayback or args.speakerCapture then
-  table.insert (roles, "speakerPlayback")
-  table.insert (roles, "speakerCapture")
-end
-for _, role in ipairs (roles) do
-  local name = args[role]
+local function add_endpoint (name, role, route)
   if type (name) ~= "string" or name == "" or endpoints[name] then
-    log:warning ("Missing or ambiguous IP call endpoints")
-    return
+    return false
   end
-  endpoints[name] = role
+  endpoints[name] = { role = role, route = route }
+  return true
+end
+local function add_optional_route (route)
+  local playback, capture = args[route .. "Playback"], args[route .. "Capture"]
+  if playback == nil and capture == nil then return true end
+  return add_endpoint (playback, "playback", route) and
+      add_endpoint (capture, "capture", route)
+end
+if not add_endpoint (args.sink, "sink") or not add_endpoint (args.source, "source") or
+    not add_endpoint (args.playback, "playback", "primary") or
+    not add_endpoint (args.capture, "capture", "primary") or
+    not add_optional_route ("speaker") or not add_optional_route ("headset") then
+  log:warning ("Missing or ambiguous IP call endpoints")
+  return
 end
 
 local names = {}
@@ -54,21 +62,15 @@ local nodes = ObjectManager {
 }
 local ports = ObjectManager { Interest { type = "port" } }
 local links = ObjectManager { Interest { type = "link" } }
-local function find_ports ()
+local function find_ports (route)
   local roles, ids, result, sink = {}, {}, {}
-  local speaker = audio["ip-speaker"]
   for node in nodes:iterate () do
-    local role = endpoints[node.properties["node.name"]]
+    local endpoint = endpoints[node.properties["node.name"]]
     -- Require the old profile to disappear before connecting its
     -- replacement. A pair of ports from different routes is unusable.
-    if speaker then
-      if role == "playback" or role == "capture" then return end
-      if role == "speakerPlayback" then role = "playback" end
-      if role == "speakerCapture" then role = "capture" end
-    elseif role == "speakerPlayback" or role == "speakerCapture" then
-      return
-    end
-    if not role or ids[role] then return end
+    if not endpoint or (endpoint.route and endpoint.route ~= route) then return end
+    local role = endpoint.role
+    if ids[role] then return end
     if role == "sink" then sink = node end
     ids[role] = node["bound-id"]
     roles[ids[role]] = role
@@ -269,13 +271,15 @@ end
 
 update = function ()
   local level, muted = audio["ip-volume-level"], audio["ip-volume-muted"]
+  local route = putils.ipVoiceCallRoute (audio)
   if not mm["voice-call-in-progress"] or mm["voice-call-audio-path"] ~= "ip" or
-      not audio["ip-volume-ready"] or not gains[level] or type (muted) ~= "boolean" then
+      not route or not audio["ip-volume-ready"] or not gains[level] or
+      type (muted) ~= "boolean" then
     failed = false
     return clear ()
   end
   if failed or restoring then return end
-  local target, sink = find_ports ()
+  local target, sink = find_ports (route)
   if not target then return clear () end
   if current then
     for name, id in pairs (target) do
@@ -290,7 +294,7 @@ update = function ()
     local gain, mute = monitor (sink)
     if not gain then return end
     current = { sink = sink, gain = gain, muted = mute, ports = target, links = {},
-                speaker = audio["ip-speaker"] }
+                route = route }
   end
   apply (current, gains[level], muted)
 end
@@ -306,7 +310,7 @@ audio:connect ("notify::ip-volume-level", update)
 audio:connect ("notify::ip-volume-muted", update)
 audio:connect ("notify::ip-volume-ready", update)
 audio:connect ("notify::ip-capture-serial", function ()
-  if not current or current.speaker ~= audio["ip-speaker"] then
+  if not current or current.route ~= putils.ipVoiceCallRoute (audio) then
     failed = false
     clear ()
     update ()

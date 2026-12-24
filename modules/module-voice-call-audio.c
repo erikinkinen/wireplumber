@@ -19,7 +19,8 @@ G_DECLARE_FINAL_TYPE (WpVoiceCallAudio, wp_voice_call_audio,
 enum {
   PROP_ZERO, PROP_DEVICE, PROP_PROFILE,
   PROP_IP_READY, PROP_IP_STEPS, PROP_IP_LEVEL, PROP_IP_MUTED,
-  PROP_IP_CAPTURE, PROP_IP_SERIAL, PROP_IP_SPEAKER, N_PROPS
+  PROP_IP_CAPTURE, PROP_IP_SERIAL, PROP_IP_SPEAKER,
+  PROP_IP_HEADSET, PROP_IP_ROUTE_AVAILABLE, N_PROPS
 };
 static GParamSpec *properties[N_PROPS];
 
@@ -41,6 +42,7 @@ struct _WpVoiceCallAudio {
   GSource *ip_switch;
   guint ip_serial;
   gboolean ip_verified, ip_speaker;
+  gboolean ip_use_jack, ip_headset, ip_available;
   guint ip_steps, ip_level;
   gboolean ip_muted, ip_ready;
   CallAudioBus *bus;
@@ -48,7 +50,7 @@ struct _WpVoiceCallAudio {
   CallPolicy policy;
   GSource *timer;
   gint generation;
-  gboolean running, closing, enabled, faulted;
+  gboolean running, reading_jack, closing, enabled, faulted;
   gboolean mute_unverified;
   GMutex io;
 };
@@ -57,6 +59,7 @@ G_DEFINE_TYPE (WpVoiceCallAudio, wp_voice_call_audio, WP_TYPE_PLUGIN)
 
 typedef enum {
   MIXER_READ,
+  MIXER_JACK,
   MIXER_CLOSE,
   MIXER_OPEN,
   MIXER_PLAYBACK,
@@ -160,7 +163,8 @@ ip_reply (WpVoiceCallAudio *self)
 static void
 ip_report (WpVoiceCallAudio *self, guint serial, gint capture)
 {
-  if (serial != self->ip_serial || !self->ip_ready || !self->ip.session)
+  if (serial != self->ip_serial || !self->ip_ready || !self->ip.session ||
+      !self->ip_available)
     return;
 
   self->ip_verified = capture == ip_capture (self);
@@ -174,16 +178,55 @@ ip_report (WpVoiceCallAudio *self, guint serial, gint capture)
 static void
 update_ip_route (WpVoiceCallAudio *self)
 {
-  gboolean speaker = self->ip.prefs && self->ip.prefs->speaker;
-  gboolean changed = self->ip_speaker != speaker;
+  CallPolicy *p = &self->ip;
+  gboolean available = !self->ip_use_jack || (p->mixer_known &&
+      p->mixer.headphone == p->mixer.microphone);
+  gboolean headset = available && self->ip_use_jack && p->mixer.headphone;
+  gboolean speaker = available && !headset && p->prefs && p->prefs->speaker;
+  gboolean speaker_changed = self->ip_speaker != speaker;
+  gboolean headset_changed = self->ip_headset != headset;
+  gboolean available_changed = self->ip_available != available;
 
   self->ip_verified = FALSE;
   self->ip_speaker = speaker;
+  self->ip_headset = headset;
+  self->ip_available = available;
   self->ip_serial++;
   /* Retire links to the old route before requesting another profile. */
   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_SERIAL]);
-  if (changed)
+  if (speaker_changed)
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_SPEAKER]);
+  if (headset_changed)
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_HEADSET]);
+  if (available_changed)
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_ROUTE_AVAILABLE]);
+}
+
+static void
+ip_jack_changed (WpVoiceCallAudio *self, const WpVoiceCallMixerState *state)
+{
+  CallPolicy *p = &self->ip;
+
+  if (!state) {
+    /* A failed read revokes capture even if the same jack later returns. */
+    if (!p->mixer_known && p->prefs->muted && !p->unmute_pending)
+      return;
+    p->mixer_known = FALSE;
+    call_policy_reset (p);
+  } else {
+    if (p->mixer_known && state->headphone == p->mixer.headphone &&
+        state->microphone == p->mixer.microphone)
+      return;
+    p->mixer = *state;
+    p->mixer_known = TRUE;
+    /* An incomplete jack report parks the card while the codec checks
+     * the mic with capture powered down. Never resume on speaker. */
+    p->prefs->speaker = FALSE;
+    p->unmute_pending = FALSE;
+  }
+  self->ip_verified = FALSE;
+  ip_reply (self);
+  update_ip_route (self);
 }
 
 static gboolean
@@ -216,7 +259,7 @@ reset (gpointer data)
   clear_volume (self);
   call_policy_reset (p);
   g_atomic_int_inc (&self->generation);
-  if (!p->session && !self->running)
+  if (!p->session && (!self->running || self->reading_jack))
     return;
   self->closing = TRUE;
   p->mixer_known = FALSE;
@@ -284,6 +327,8 @@ worker (GTask *task, gpointer object, gpointer data, GCancellable *cancel)
 
   if (job->action == MIXER_CLOSE)
     result = mute_capture (self, &job->state);
+  else if (job->action == MIXER_JACK)
+    result = wp_voice_call_mixer_read_jack (&self->config, &job->state);
   else if (job->action == MIXER_READ)
     result = wp_voice_call_mixer_read (&self->config, &job->state);
   else if (job->generation != g_atomic_int_get (&self->generation))
@@ -316,8 +361,14 @@ done (GObject *object, GAsyncResult *res, gpointer data)
   int result = g_task_propagate_int (G_TASK (res), NULL);
 
   self->running = FALSE;
+  self->reading_jack = FALSE;
   if (job->generation != g_atomic_int_get (&self->generation)) {
     check_now (self);
+    return;
+  }
+  if (job->action == MIXER_JACK) {
+    if (self->enabled && self->ip.session)
+      ip_jack_changed (self, result < 0 ? NULL : &job->state);
     return;
   }
   if (job->action == MIXER_CLOSE) {
@@ -372,6 +423,7 @@ submit (WpVoiceCallAudio *self, MixerAction action)
 
   g_assert (!self->running);
   self->running = TRUE;
+  self->reading_jack = action == MIXER_JACK;
   job->generation = g_atomic_int_get (&self->generation);
   job->action = action;
   job->target = self->policy.target;
@@ -391,6 +443,8 @@ check_now (WpVoiceCallAudio *self)
     return;
   if (self->closing)
     submit (self, MIXER_CLOSE);
+  else if (self->ip_use_jack && self->ip.session)
+    submit (self, MIXER_JACK);
   else if (self->enabled && !self->faulted && self->policy.session)
     submit (self, MIXER_READ);
 }
@@ -414,8 +468,8 @@ request_ip (WpVoiceCallAudio *self, CallAudioRequest *req, const gchar *cmd)
   }
   if (speaker || g_str_equal (cmd, "auto")) {
     if (self->ip_request || !self->ip_verified ||
-        (speaker && g_strcmp0 (wp_properties_get (self->args, "ip.speaker"),
-            "true"))) {
+        (speaker && (self->ip_headset || g_strcmp0 (
+            wp_properties_get (self->args, "ip.speaker"), "true")))) {
       call_audio_request_complete (req, NULL);
     } else if (self->ip_speaker == speaker) {
       call_audio_request_complete (req, ip_status (self));
@@ -553,10 +607,22 @@ set_ip_session (WpVoiceCallAudio *self, GObject *session, gboolean setup)
     return;
 
   ip_ready_changed (FALSE, self);
+  if (self->ip_use_jack) {
+    g_atomic_int_inc (&self->generation);
+    if (self->timer) {
+      g_source_destroy (self->timer);
+      g_clear_pointer (&self->timer, g_source_unref);
+    }
+  }
   call_policy_session (&self->ip, session != NULL, session, setup);
   update_ip_route (self);
   if (session) {
     g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
+    if (self->ip_use_jack) {
+      wp_context_timeout_add (WP_CONTEXT (wp_core_get_main_context (core)),
+          &self->timer, 200, tick, self, NULL);
+      check_now (self);
+    }
     self->ip_volume = call_volume_new (core, self->ip_steps - 1,
         self->ip_level, self->ip_muted, ip_changed, self);
     if (self->ip_volume)
@@ -659,7 +725,8 @@ disable (WpPlugin *plugin)
   call_audio_bus_free (g_steal_pointer (&self->bus));
   reply (self, NULL);
   g_atomic_int_inc (&self->generation);
-  if (self->closing || self->running || self->policy.session || self->mute_unverified) {
+  if (self->closing || (self->running && !self->reading_jack) ||
+      self->policy.session || self->mute_unverified) {
     WpVoiceCallMixerState state;
     g_autoptr (GMutexLocker) lock = g_mutex_locker_new (&self->io);
     /* There may be no further iterations of the main loop. Drain an
@@ -718,6 +785,12 @@ get_property (GObject *object, guint prop, GValue *value, GParamSpec *pspec)
     case PROP_IP_SPEAKER:
       g_value_set_boolean (value, self->ip_speaker);
       break;
+    case PROP_IP_HEADSET:
+      g_value_set_boolean (value, self->ip_headset);
+      break;
+    case PROP_IP_ROUTE_AVAILABLE:
+      g_value_set_boolean (value, self->ip_available);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop, pspec);
   }
@@ -750,6 +823,11 @@ wp_voice_call_audio_class_init (WpVoiceCallAudioClass *klass)
       NULL, 0, G_MAXUINT, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   properties[PROP_IP_SPEAKER] = g_param_spec_boolean ("ip-speaker", NULL,
       NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_HEADSET] = g_param_spec_boolean ("ip-headset", NULL,
+      NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_ROUTE_AVAILABLE] = g_param_spec_boolean (
+      "ip-route-available", NULL, NULL, TRUE,
+      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties (object, N_PROPS, properties);
   g_signal_new_class_handler ("report-ip-capture", G_TYPE_FROM_CLASS (klass),
       G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION, G_CALLBACK (ip_report), NULL, NULL,
@@ -771,6 +849,9 @@ wireplumber__module_init (WpCore *core, WpSpaJson *json, GError **err)
   WpVoiceCallMixerConfig *c = &self->config;
 
   self->args = str ? wp_properties_new_string (str) : wp_properties_new_empty ();
+  self->ip_use_jack = !g_strcmp0 (wp_properties_get (self->args, "ip.headset"),
+      "true");
+  self->ip_available = !self->ip_use_jack;
   const gchar *steps = wp_properties_get (self->args, "ip.volume.steps");
   if (steps) {
     guint64 n;

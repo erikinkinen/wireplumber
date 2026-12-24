@@ -77,7 +77,44 @@ selected, mapped = pick (props, { ip, speaker, ip_speaker }, "ip", ip_speaker.na
 assert (mapped and not selected)
 ip_speaker.available = "yes"
 
--- Aliasing either IP endpoint to a modem profile is unsafe in both
+-- Unverified jack readings must close both directions even when the
+-- previous route remains available in the server's current snapshot.
+local audio = {}
+local route = putils.ipVoiceCallRoute
+assert (route (audio) == "primary")
+audio["ip-route-available"] = false
+assert (not route (audio))
+assert (pick (props, profiles, "ip", "off") == off)
+audio["ip-headset"] = true
+assert (not route (audio))
+audio["ip-route-available"] = true
+assert (route (audio) == "headset")
+audio["ip-speaker"] = true
+assert (not route (audio))
+audio["ip-headset"] = false
+assert (route (audio) == "speaker")
+
+local ip_headset = { name = "VoiceCallIP (Headset)", priority = 104 }
+table.insert (profiles, ip_headset)
+props["device.voice-call.profile.ip.headset"] = ip_headset.name
+assert (putils.isVoiceCallProfile (props, ip_headset))
+assert (putils.isIPVoiceCallProfile (props, ip_headset.name))
+assert (pick (props, profiles, "ip", ip_headset.name) == ip_headset)
+assert (pick (props, profiles, "ip", ip_speaker.name) == ip_speaker)
+assert (pick (props, profiles, "ip") == ip)
+assert (pick (props, profiles, "modem", ip_headset.name) == off)
+ip_headset.available = "no"
+assert (pick (props, profiles, "ip", ip_headset.name) == off)
+selected, mapped = pick (props, { ip, ip_speaker }, "ip", ip_headset.name)
+assert (mapped and not selected)
+ip_headset.available = "yes"
+headset.available = "yes"
+props["device.voice-call.profile.ip.headset"] = headset.name
+assert (not putils.isIPVoiceCallProfile (props, headset.name))
+assert (pick (props, profiles, "ip", headset.name) == off)
+assert (pick (props, profiles, "modem", headset.name) == off)
+
+-- Aliasing any IP endpoint to a modem profile is unsafe in both
 -- directions, including on cards with no managed modem routes.
 props["device.voice-call.profile.ip.speaker"] = speaker.name
 assert (not putils.isIPVoiceCallProfile (props, speaker.name))
@@ -102,3 +139,11 @@ assert (pick (simple, profiles, "ip", ip_speaker.name) == ip_speaker)
 simple["device.voice-call.profile.ip.speaker"] = modem.name
 assert (pick (simple, profiles, "modem") == off)
 assert (pick (simple, profiles, "ip", modem.name) == off)
+
+-- A card with just a wired alternate needs no speaker mapping.
+local wired = { ["device.voice-call.profile.ip.headset"] = ip_headset.name }
+assert (putils.hasIPVoiceCallProfile (wired))
+assert (not putils.hasVoiceCallRoutes (wired))
+assert (pick (wired, profiles, "ip", ip_headset.name) == off)
+wired["device.voice-call.profile.ip"] = ip.name
+assert (pick (wired, profiles, "ip", ip_headset.name) == ip_headset)
