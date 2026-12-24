@@ -445,8 +445,9 @@ script_run (ScriptRunnerFixture *f, gconstpointer argv)
   const gchar *test_suite = args [1];
   const gchar *test_script = args [2];
 
-  /* only the script-tests suite registers and uses audiotestsrc */
+  /* Only script-tests uses audiotestsrc. Pure policy tests need no nodes. */
   if (g_str_equal (test_suite, "script-tests") &&
+      g_strcmp0 (args [3], "--no-audio") != 0 &&
       !test_is_spa_lib_installed (&f->base, "audiotestsrc")) {
     g_test_skip ("The pipewire audiotestsrc factory was not found");
     return;
@@ -579,7 +580,7 @@ main (gint argc, gchar *argv[])
   g_test_init (&argc, &argv, NULL);
   wp_init (WP_INIT_ALL);
 
-  g_assert_cmpint (argc, >= , 1);
+  g_assert_cmpint (argc, >= , 3);
   gchar **args = (gchar **) argv;
   gchar *test_suite = args [1];
 
