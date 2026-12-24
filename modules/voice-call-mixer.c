@@ -151,6 +151,43 @@ route_control (snd_ctl_t * ctl, const WpVoiceCallMixerConfig * c,
   return snd_ctl_elem_write (ctl, value);
 }
 
+/* A hostless call has discrete calibrated levels. Zero is a valid, audible
+ * level, so require a separate playback switch. */
+static int
+volume_control (snd_ctl_t *ctl, const gchar *name, gboolean write,
+    WpVoiceCallMixerState *state)
+{
+  snd_ctl_elem_info_t *info;
+  snd_ctl_elem_value_t *value;
+  long max, level;
+  int res;
+
+  snd_ctl_elem_info_alloca (&info);
+  snd_ctl_elem_value_alloca (&value);
+  res = lookup (ctl, SND_CTL_ELEM_IFACE_MIXER, name,
+      SND_CTL_ELEM_TYPE_INTEGER, TRUE, info, value);
+  if (res < 0)
+    return res;
+  max = snd_ctl_elem_info_get_max (info);
+  if (snd_ctl_elem_info_get_min (info) != 0 || max < 1 || max > G_MAXINT ||
+      snd_ctl_elem_info_get_step (info) > 1)
+    return -EINVAL;
+  if (write) {
+    if (state->level > max || state->max_level != max)
+      return -ERANGE;
+    snd_ctl_elem_value_set_integer (value, 0, state->level);
+    return snd_ctl_elem_write (ctl, value);
+  }
+  if ((res = snd_ctl_elem_read (ctl, value)) < 0)
+    return res;
+  level = snd_ctl_elem_value_get_integer (value, 0);
+  if (level < 0 || level > max)
+    return -ERANGE;
+  state->level = level;
+  state->max_level = max;
+  return 0;
+}
+
 static int
 read_state (snd_ctl_t * ctl, const WpVoiceCallMixerConfig * c,
     WpVoiceCallMixerState * state)
@@ -167,6 +204,14 @@ read_state (snd_ctl_t * ctl, const WpVoiceCallMixerConfig * c,
       (res = read_switch (ctl, card, c->headphone, &state->headphone)) < 0 ||
       (res = read_switch (ctl, card, c->microphone, &state->microphone)) < 0)
     return res;
+  /* A missing optional playback control, e.g. on an older kernel, must
+   * never prevent microphone shutdown. */
+  state->max_level = 0;
+  if (c->volume && c->playback &&
+      g_strcmp0 (c->playback, c->capture) &&
+      g_strcmp0 (c->playback, c->afe_capture) &&
+      read_switch (ctl, mixer, c->playback, &state->playback) == 0)
+    volume_control (ctl, c->volume, FALSE, state);
   return route_control (ctl, c, &state->route);
 }
 
@@ -203,6 +248,55 @@ gates_muted (snd_ctl_t * ctl, const WpVoiceCallMixerConfig * c)
   return read_switch (ctl, SND_CTL_ELEM_IFACE_MIXER, c->capture, &capture) == 0 &&
       read_switch (ctl, SND_CTL_ELEM_IFACE_MIXER, c->afe_capture, &afe) == 0 &&
       !capture && !afe;
+}
+
+int
+wp_voice_call_mixer_set_playback (const WpVoiceCallMixerConfig *config,
+    WpVoiceCallRoute expected, guint level, gboolean muted,
+    WpVoiceCallMixerState *state)
+{
+  WpVoiceCallMixerState now = { 0 };
+  snd_ctl_t *ctl;
+  int res;
+
+  res = open_card (config, TRUE, &ctl);
+  if (res < 0)
+    return res;
+  if ((res = read_state (ctl, config, &now)) < 0)
+    goto out;
+  if (!matches (&now, expected) || !now.max_level || level > now.max_level) {
+    res = -ESTALE;
+    goto out;
+  }
+  /* Mute before lowering the gain. Only unmute after confirming the
+   * requested level on the same route. Never write a capture control. */
+  if (muted && now.playback &&
+      (res = write_switch (ctl, config->playback, FALSE)) < 0)
+    goto out;
+  if (level != now.level) {
+    now.level = level;
+    if ((res = volume_control (ctl, config->volume, TRUE, &now)) < 0)
+      goto out;
+  }
+  if ((res = read_state (ctl, config, &now)) < 0)
+    goto out;
+  if (!matches (&now, expected) || !now.max_level || now.level != level) {
+    res = -ESTALE;
+    goto out;
+  }
+  if (!muted && !now.playback) {
+    if ((res = write_switch (ctl, config->playback, TRUE)) < 0 ||
+        (res = read_state (ctl, config, &now)) < 0)
+      goto out;
+  }
+  if (!matches (&now, expected) || !now.max_level ||
+      now.level != level || now.playback == !!muted)
+    res = -ESTALE;
+  else if (state)
+    *state = now;
+out:
+  snd_ctl_close (ctl);
+  return res;
 }
 
 int

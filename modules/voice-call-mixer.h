@@ -27,6 +27,8 @@ typedef struct {
   const gchar *capture;
   const gchar *afe_capture;
   const gchar *routes[WP_VOICE_CALL_N_ROUTES];
+  const gchar *volume;
+  const gchar *playback;
 } WpVoiceCallMixerConfig;
 
 typedef struct {
@@ -35,6 +37,9 @@ typedef struct {
   gboolean microphone;
   gboolean capture;
   gboolean afe_capture;
+  guint max_level;
+  guint level;
+  gboolean playback;
 } WpVoiceCallMixerState;
 
 /* Call serially from a worker. Each operation opens its own temporary handle.
@@ -46,5 +51,9 @@ int wp_voice_call_mixer_read (const WpVoiceCallMixerConfig * config,
  * requests unconditional mute, even if the selected route has changed. */
 int wp_voice_call_mixer_set_capture (const WpVoiceCallMixerConfig * config,
     WpVoiceCallRoute expected, gboolean enable, WpVoiceCallMixerState * state);
+
+int wp_voice_call_mixer_set_playback (const WpVoiceCallMixerConfig * config,
+    WpVoiceCallRoute expected, guint level, gboolean muted,
+    WpVoiceCallMixerState * state);
 
 G_END_DECLS

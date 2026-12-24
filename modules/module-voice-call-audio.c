@@ -6,6 +6,7 @@
 #include <gio/gio.h>
 #include <wp/wp.h>
 #include "voice-call-policy.h"
+#include "voice-call-volume.h"
 #include "call-audio-bus.h"
 #include "dbus-connection-state.h"
 
@@ -27,6 +28,9 @@ struct _WpVoiceCallAudio {
   const gchar *device;
   const gchar *profiles[WP_VOICE_CALL_N_ROUTES];
   WpVoiceCallMixerConfig config;
+  CallVolume *volume;
+  guint level;
+  gboolean muted, volume_pending;
   CallAudioBus *bus;
   CallAudioRequest *pending;
   CallPolicy policy;
@@ -39,15 +43,61 @@ struct _WpVoiceCallAudio {
 
 G_DEFINE_TYPE (WpVoiceCallAudio, wp_voice_call_audio, WP_TYPE_PLUGIN)
 
+typedef enum {
+  MIXER_READ,
+  MIXER_CLOSE,
+  MIXER_OPEN,
+  MIXER_PLAYBACK,
+} MixerAction;
+
 typedef struct {
   gint generation;
-  CallAction action;
+  MixerAction action;
   WpVoiceCallRoute target;
   WpVoiceCallMixerState state;
+  gboolean muted;
+  guint level;
 } MixerJob;
 
 static void check_now (WpVoiceCallAudio *self);
-static void submit (WpVoiceCallAudio *self, CallAction action);
+static void submit (WpVoiceCallAudio *self, MixerAction action);
+
+static void
+clear_volume (WpVoiceCallAudio *self)
+{
+  self->volume_pending = FALSE;
+  g_clear_pointer (&self->volume, call_volume_free);
+}
+
+/* Collect slider motion while the worker is busy. Only the most recent
+ * value is applied after verifying the route on the next policy tick. */
+static void
+volume_changed (guint level, gboolean muted, gpointer data)
+{
+  WpVoiceCallAudio *self = data;
+
+  self->level = level;
+  self->muted = muted;
+  self->volume_pending = TRUE;
+}
+
+static void
+sync_volume (WpVoiceCallAudio *self)
+{
+  WpVoiceCallMixerState *s = &self->policy.mixer;
+
+  if (!s->max_level) {
+    clear_volume (self);
+  } else if (!self->volume) {
+    g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
+    self->volume = call_volume_new (core, s->max_level, s->level,
+        !s->playback, volume_changed, self);
+  } else if (self->volume_pending) {
+    submit (self, MIXER_PLAYBACK);
+  } else {
+    call_volume_sync (self->volume, s->level, !s->playback);
+  }
+}
 
 static void
 reply (WpVoiceCallAudio *self, const gchar *result)
@@ -69,6 +119,7 @@ reset (gpointer data)
   CallPolicy *p = &self->policy;
 
   reply (self, NULL);
+  clear_volume (self);
   call_policy_reset (p);
   g_atomic_int_inc (&self->generation);
   if (!p->session && !self->running)
@@ -137,13 +188,21 @@ worker (GTask *task, gpointer object, gpointer data, GCancellable *cancel)
   int result;
   g_autoptr (GMutexLocker) lock = g_mutex_locker_new (&self->io);
 
-  if (job->action == CALL_CLOSE)
+  if (job->action == MIXER_CLOSE)
     result = mute_capture (self, &job->state);
-  else if (job->action != CALL_OPEN)
+  else if (job->action == MIXER_READ)
     result = wp_voice_call_mixer_read (&self->config, &job->state);
   else if (job->generation != g_atomic_int_get (&self->generation))
     result = -ECANCELED;
-  else {
+  else if (job->action == MIXER_PLAYBACK) {
+    result = wp_voice_call_mixer_set_playback (&self->config,
+        job->target, job->level, job->muted, &job->state);
+    if (result < 0) {
+      wp_warning_object (self, "Could not apply call playback volume: %s",
+          g_strerror (-result));
+      result = wp_voice_call_mixer_read (&self->config, &job->state);
+    }
+  } else {
     result = wp_voice_call_mixer_set_capture (&self->config, job->target,
         TRUE, &job->state);
     if (job->generation != g_atomic_int_get (&self->generation)) {
@@ -167,21 +226,22 @@ done (GObject *object, GAsyncResult *res, gpointer data)
     check_now (self);
     return;
   }
-  if (job->action == CALL_CLOSE) {
+  if (job->action == MIXER_CLOSE) {
     self->closing = FALSE;
     self->mute_unverified = result < 0;
     if (self->mute_unverified)
       wp_warning_object (self, "Could not verify capture shutdown");
   }
   if (result < 0) {
+    clear_volume (self);
     self->faulted = TRUE;
     p->mixer_known = FALSE;
     call_policy_reset (p);
     p->target = WP_VOICE_CALL_ROUTE_OFF;
     notify_profile (self);
     reply (self, NULL);
-    if (job->action != CALL_CLOSE)
-      submit (self, CALL_CLOSE);
+    if (job->action != MIXER_CLOSE)
+      submit (self, MIXER_CLOSE);
     return;
   }
   if (!self->enabled || self->faulted || !p->session)
@@ -191,24 +251,27 @@ done (GObject *object, GAsyncResult *res, gpointer data)
   read_profile (self);
   switch (call_policy_next (p)) {
     case CALL_CLOSE:
-      submit (self, CALL_CLOSE);
+      submit (self, MIXER_CLOSE);
       break;
     case CALL_SELECT:
+      clear_volume (self);
       notify_profile (self);
       break;
     case CALL_OPEN:
-      submit (self, CALL_OPEN);
+      submit (self, MIXER_OPEN);
       break;
     case CALL_SETTLED:
       reply (self, call_policy_status (p));
+      sync_volume (self);
       break;
     case CALL_WAIT:
+      clear_volume (self);
       break;
   }
 }
 
 static void
-submit (WpVoiceCallAudio *self, CallAction action)
+submit (WpVoiceCallAudio *self, MixerAction action)
 {
   g_autoptr (GTask) task = g_task_new (self, NULL, done, NULL);
   MixerJob *job = g_new0 (MixerJob, 1);
@@ -218,6 +281,11 @@ submit (WpVoiceCallAudio *self, CallAction action)
   job->generation = g_atomic_int_get (&self->generation);
   job->action = action;
   job->target = self->policy.target;
+  if (action == MIXER_PLAYBACK) {
+    job->level = self->level;
+    job->muted = self->muted;
+    self->volume_pending = FALSE;
+  }
   g_task_set_task_data (task, job, g_free);
   g_task_run_in_thread (task, worker);
 }
@@ -228,9 +296,9 @@ check_now (WpVoiceCallAudio *self)
   if (!self->enabled || self->running)
     return;
   if (self->closing)
-    submit (self, CALL_CLOSE);
+    submit (self, MIXER_CLOSE);
   else if (self->enabled && !self->faulted && self->policy.session)
-    submit (self, CALL_WAIT);
+    submit (self, MIXER_READ);
 }
 
 static gboolean
@@ -270,6 +338,7 @@ set_call (WpVoiceCallAudio *self, gboolean active, GObject *session, gboolean se
     g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
 
     reply (self, NULL);
+    clear_volume (self);
     g_atomic_int_inc (&self->generation);
     self->closing = TRUE;
     self->faulted = FALSE;
@@ -364,6 +433,7 @@ disable (WpPlugin *plugin)
 {
   WpVoiceCallAudio *self = WP_VOICE_CALL_AUDIO (plugin);
   self->enabled = FALSE;
+  clear_volume (self);
   if (self->timer) {
     g_source_destroy (self->timer);
     g_clear_pointer (&self->timer, g_source_unref);
@@ -465,6 +535,17 @@ wireplumber__module_init (WpCore *core, WpSpaJson *json, GError **err)
   REQUIRE ("mic-jack", c->microphone);
   REQUIRE ("capture", c->capture);
   REQUIRE ("capture-afe", c->afe_capture);
+  if (wp_properties_get (self->args, "volume") ||
+      wp_properties_get (self->args, "playback")) {
+    REQUIRE ("volume", c->volume);
+    REQUIRE ("playback", c->playback);
+    if (g_str_equal (c->playback, c->capture) ||
+        g_str_equal (c->playback, c->afe_capture)) {
+      g_set_error_literal (err, WP_DOMAIN_LIBRARY, WP_LIBRARY_ERROR_INVARIANT,
+          "Playback switch must be independent of capture");
+      return NULL;
+    }
+  }
   REQUIRE ("route.off", c->routes[0]);
   REQUIRE ("route.earpiece", c->routes[1]);
   REQUIRE ("route.headset", c->routes[2]);

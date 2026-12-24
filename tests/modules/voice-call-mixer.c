@@ -20,13 +20,15 @@ static const WpVoiceCallMixerConfig config = {
   .headphone = "Headphone Jack", .microphone = "Headset Mic Jack",
   .route = "MD1 Speech Route",
   .capture = "MD1 Voice Capture Switch", .afe_capture = "MD1 Capture Switch",
+  .volume = "MD1 Voice Playback Volume", .playback = "MD1 Voice Playback Switch",
   .routes = { "Off", "Earpiece", "Headset", "Speaker" },
 };
 
-enum { ROUTE, HP, MIC, CAP, AFE, N_CONTROLS };
+enum { ROUTE, HP, MIC, CAP, AFE, VOL, PLAY, N_CONTROLS };
 enum { OK, WRONG_ID, WRONG_NAME, LOST_JACK, LOST_MIC, MOVED, STALE_CAPTURE,
   STALE_AFE, WRITE_FAILED, FAILED_READBACK, STUCK_MANAGED, BOTH_STUCK,
-  NO_ROUTE_OFF, WRONG_TYPE, INACTIVE, WIDE, DISAPPEARED, READONLY, BAD_ITEM };
+  NO_ROUTE_OFF, WRONG_TYPE, INACTIVE, WIDE, DISAPPEARED, READONLY, BAD_ITEM,
+  MISSING_VOLUME, STALE_VOLUME, MOVED_VOLUME, READONLY_VOLUME };
 /* Deliberately different hardware and policy route ordering. */
 static const WpVoiceCallRoute order[] = { SPK, OFF, JACK, EAR };
 static struct {
@@ -35,13 +37,15 @@ static struct {
   guint route;
   gboolean hp, mic, capture, afe, readonly;
   guint opens, closes, enable, mute, raw, off;
+  guint level, volume_writes;
+  gboolean playback;
 } card;
 
 static const char *
 control_name (guint key)
 {
   const char *names[] = { config.route, config.headphone, config.microphone,
-    config.capture, config.afe_capture };
+    config.capture, config.afe_capture, config.volume, config.playback };
   return names[key];
 }
 
@@ -78,6 +82,8 @@ find (snd_ctl_ext_t * ctl, const snd_ctl_elem_id_t * id)
           SND_CTL_ELEM_IFACE_MIXER);
       if (key == MIC && card.fault == DISAPPEARED)
         break;
+      if (key == VOL && card.fault == MISSING_VOLUME)
+        break;
       return key;
     }
   return SND_CTL_EXT_KEY_NOT_FOUND;
@@ -88,13 +94,15 @@ attribute (snd_ctl_ext_t * ctl, snd_ctl_ext_key_t key, int * type, guint * acces
     guint * size)
 {
   *type = key == ROUTE ? SND_CTL_ELEM_TYPE_ENUMERATED :
-      SND_CTL_ELEM_TYPE_BOOLEAN;
+      key == VOL ? SND_CTL_ELEM_TYPE_INTEGER : SND_CTL_ELEM_TYPE_BOOLEAN;
   *access = key == HP || key == MIC ? SND_CTL_EXT_ACCESS_READ :
       SND_CTL_EXT_ACCESS_READWRITE;
   *size = 1;
   if (key == MIC && card.fault == WRONG_TYPE)
     *type = SND_CTL_ELEM_TYPE_BYTES;
   if (key == CAP && card.fault == READONLY)
+    *access = SND_CTL_EXT_ACCESS_READ;
+  if (key == VOL && card.fault == READONLY_VOLUME)
     *access = SND_CTL_EXT_ACCESS_READ;
   if (key == HP && card.fault == INACTIVE)
     *access |= SND_CTL_EXT_ACCESS_INACTIVE;
@@ -148,9 +156,20 @@ write_route (snd_ctl_ext_t * ctl, snd_ctl_ext_key_t key, guint * value)
 }
 
 static int
+integer_info (snd_ctl_ext_t * ctl, snd_ctl_ext_key_t key, long *min, long *max,
+    long *step)
+{
+  *min = 0;
+  *max = key == VOL ? 6 : 1;
+  *step = 1;
+  return 0;
+}
+
+static int
 read_bit (snd_ctl_ext_t * ctl, snd_ctl_ext_key_t key, long * value)
 {
-  const gboolean bits[] = { FALSE, card.hp, card.mic, card.capture, card.afe };
+  const long bits[] = { FALSE, card.hp, card.mic, card.capture, card.afe,
+    card.level, card.playback };
   if (key == MIC && card.enable && card.fault == FAILED_READBACK)
     return -ENODEV;
   *value = bits[key];
@@ -161,6 +180,19 @@ static int
 write_bit (snd_ctl_ext_t * ctl, snd_ctl_ext_key_t key, long * value)
 {
   g_assert_false (card.readonly);
+  if (key == VOL) {
+    g_assert_cmpuint (*value, <=, 6);
+    card.volume_writes++;
+    if (card.fault != STALE_VOLUME)
+      card.level = *value;
+    if (card.fault == MOVED_VOLUME)
+      card.route = SPK;
+    return 1;
+  }
+  if (key == PLAY) {
+    card.playback = *value;
+    return 1;
+  }
   if (key == AFE) {
     g_assert_false (*value);
     card.raw++;
@@ -195,6 +227,7 @@ write_bit (snd_ctl_ext_t * ctl, snd_ctl_ext_key_t key, long * value)
 static const snd_ctl_ext_callback_t callbacks = {
   .close = close_card, .elem_count = count, .elem_list = list,
   .find_elem = find, .get_attribute = attribute,
+  .get_integer_info = integer_info,
   .get_enumerated_info = items, .get_enumerated_name = item,
   .read_enumerated = read_route, .write_enumerated = write_route,
   .read_integer = read_bit, .write_integer = write_bit,
@@ -319,5 +352,41 @@ main (void)
   g_assert_false (card.capture || card.afe || card.enable || card.off);
   g_assert_cmpuint (card.opens, ==, card.closes);
   g_print ("PASS unconditional mute despite changed route and jack, temporary handles released\n");
+
+  for (guint route = EAR; route <= SPK; route++) {
+    reset (OK, route, route == JACK, route == JACK);
+    card.capture = card.afe = TRUE;
+    for (guint level = 0; level <= 6; level++) {
+      for (guint mute = 0; mute <= 1; mute++) {
+        res = wp_voice_call_mixer_set_playback (&config, route, level, mute, &state);
+        g_assert_cmpint (res, ==, 0);
+        g_assert_cmpuint (state.max_level, ==, 6);
+        g_assert_cmpuint (state.level, ==, level);
+        g_assert_cmpint (state.playback, ==, !mute);
+        g_assert_true (state.capture && state.afe_capture);
+        g_assert_false (card.enable || card.raw || card.mute || card.off);
+      }
+    }
+    g_assert_cmpuint (card.volume_writes, ==, 6);
+    g_assert_cmpint (wp_voice_call_mixer_set_playback (&config, route, 7,
+            FALSE, &state), <, 0);
+    g_assert_false (card.playback);
+  }
+  g_print ("PASS independent voice volume and output mute on all three routes\n");
+  for (int fault = MISSING_VOLUME; fault <= READONLY_VOLUME; fault++) {
+    reset (fault, EAR, FALSE, FALSE);
+    res = wp_voice_call_mixer_set_playback (&config, EAR, 4, FALSE, &state);
+    g_assert_cmpint (res, <, 0);
+    g_assert_false (card.playback || card.enable || card.raw || card.mute);
+    g_assert_cmpint (wp_voice_call_mixer_set_capture (&config, OFF, FALSE, &state), ==, 0);
+    g_assert_cmpuint (card.opens, ==, card.closes);
+  }
+  reset (OK, EAR, FALSE, FALSE);
+  bad = config;
+  bad.playback = config.capture;
+  g_assert_cmpint (wp_voice_call_mixer_set_playback (&bad, EAR, 4, FALSE, &state), <, 0);
+  g_assert_cmpint (wp_voice_call_mixer_set_playback (&config, SPK, 4, FALSE, &state), <, 0);
+  g_assert_false (card.playback || card.enable || card.volume_writes);
+  g_print ("PASS unavailable, stale, mismatched and aliased volume controls\n");
   return 0;
 }

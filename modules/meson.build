@@ -150,10 +150,11 @@ if alsa_call_dep.found()
       'module-voice-call-audio.c',
       'voice-call-policy.c',
       'voice-call-mixer.c',
+      'voice-call-volume.c',
       'call-audio-bus.c',
     ],
     install : true,
     install_dir : wireplumber_module_dir,
-    dependencies : [wp_dep, alsa_call_dep],
+    dependencies : [wp_dep, alsa_call_dep, pipewire_dep],
   )
 endif
