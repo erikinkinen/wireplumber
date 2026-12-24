@@ -46,6 +46,7 @@ local nodes = ObjectManager {
   },
 }
 local ports = ObjectManager { Interest { type = "port" } }
+local links = ObjectManager { Interest { type = "link" } }
 local function find_ports ()
   local roles, ids, result, sink = {}, {}, {}
   for node in nodes:iterate () do
@@ -102,12 +103,21 @@ end
 
 local current, failed, restoring, update
 
+local function report (group, state)
+  if group.serial then
+    audio:call ("report-ip-capture", group.serial, state)
+  end
+end
+
 local function clear ()
   local old = current
   current = nil
   if not old then return end
   if old.timeout then old.timeout:destroy () end
-  for _, link in ipairs (old.links) do
+  if old.check then old.check:destroy () end
+  report (old, -1)
+  if old.capture then old.capture:deactivate (Features.ALL) end
+  for _, link in pairs (old.links) do
     link:deactivate (Features.ALL)
   end
 
@@ -123,41 +133,96 @@ local function clear ()
   end
 end
 
-local function fail ()
+local function fail (reason)
   failed = true
   clear ()
-  log:warning ("Could not establish the IP call audio path")
+  log:warning ("Could not establish the IP call audio path: " .. reason)
+end
+
+-- Only acknowledge the actual graph. A request to remove a link can be
+-- queued while the previous proxy is still visible to other clients.
+local function verify (group)
+  if current ~= group or not group.serial then return end
+  local p, count = group.ports, 0
+  local expected = { [p.left] = group.links[1], [p.right] = group.links[2],
+                     [p.uplink] = group.capture }
+  for link in links:iterate () do
+    local port = tonumber (link.properties["link.input.port"])
+    if port == p.left or port == p.right or port == p.uplink then
+      local owned = expected[port]
+      if not owned or (owned:get_active_features () & Feature.Proxy.BOUND) == 0
+          or owned["bound-id"] ~= link["bound-id"] then
+        if not group.check then fail ("unexpected link") end
+        return
+      end
+      count = count + 1
+    end
+  end
+  if count ~= (group.capture and 3 or 2) then
+    if not group.check then fail ("link disappeared") end
+    return
+  end
+  if group.check then
+    group.check:destroy ()
+    group.check = nil
+    report (group, group.capture and 1 or 0)
+  end
+end
+
+local function link_ports (group, output, input)
+  local link = Link ("link-factory", {
+    ["link.output.port"] = output,
+    ["link.input.port"] = input,
+    ["object.linger"] = false,
+  })
+  if not link then return end
+  link:activate (Features.ALL, function (_, err)
+    if current ~= group then return end
+    if err and (input ~= group.ports.uplink or group.capture == link) then
+      fail ("link activation")
+    else
+      verify (group)
+    end
+  end)
+  return link
 end
 
 local function connect_ports (group)
   local p = group.ports
-  for _, pair in ipairs ({{p.downlink, p.left},
-                           {p.downlink, p.right},
-                           {p.mic, p.uplink}}) do
-    if current ~= group then return end
-    local link = Link ("link-factory", {
-      ["link.output.port"] = pair[1],
-      ["link.input.port"] = pair[2],
-      ["object.linger"] = false,
-    })
-    if not link then
-      fail ()
-      return
-    end
-    table.insert (group.links, link)
-    link:activate (Features.ALL, function (_, err)
-      if err and current == group then
-        fail ()
-      end
-    end)
+  local serial = audio["ip-capture-serial"]
+  if group.serial == serial then return end
+  group.serial = serial
+  if group.check then group.check:destroy () end
+  group.check = Core.timeout_add (500, function ()
+    group.check = nil
+    if current == group then fail ("link verification timed out") end
+    return false
+  end)
+  if #group.links == 0 then
+    group.links[1] = link_ports (group, p.downlink, p.left)
+    group.links[2] = link_ports (group, p.downlink, p.right)
+    if not group.links[1] or not group.links[2] then return fail ("playback link creation") end
   end
+  -- The virtual source remains clocked and delivers silence when the
+  -- physical microphone is disconnected. Keep both playback links.
+  if audio["ip-capture-enabled"] then
+    if not group.capture then
+      group.capture = link_ports (group, p.mic, p.uplink)
+      if not group.capture then return fail ("microphone link creation") end
+    end
+  elseif group.capture then
+    local old = group.capture
+    group.capture = nil
+    old:deactivate (Features.ALL)
+  end
+  Core.sync (function () verify (group) end)
 end
 
 -- Initial playback and capture wait for a readback. Later volume changes
 -- keep the same links, but any unconfirmed write closes both directions.
 local function apply (group, gain, muted)
   local volume, mute = monitor (group.sink)
-  if not volume then return fail () end
+  if not volume then return fail ("monitor properties") end
   if math.abs (volume - gain) < 0.000001 and mute == muted and
       (not group.timeout or (group.target == gain and group.mute == muted)) then
     if group.timeout then
@@ -165,18 +230,18 @@ local function apply (group, gain, muted)
       group.timeout = nil
     end
     group.target, group.mute = gain, muted
-    if #group.links == 0 then connect_ports (group) end
+    connect_ports (group)
     return
   end
   if group.target == gain and group.mute == muted then
-    if not group.timeout then fail () end
+    if not group.timeout then fail ("unexpected monitor gain") end
     return
   end
   group.target, group.mute, group.written = gain, muted, true
   if group.timeout then group.timeout:destroy () end
   group.timeout = Core.timeout_add (250, function ()
     group.timeout = nil
-    if current == group then fail () end
+    if current == group then fail ("monitor timeout") end
     return false
   end)
   set_monitor (group.sink, gain, muted)
@@ -222,9 +287,21 @@ end)
 audio:connect ("notify::ip-volume-level", update)
 audio:connect ("notify::ip-volume-muted", update)
 audio:connect ("notify::ip-volume-ready", update)
+audio:connect ("notify::ip-capture-serial", function ()
+  if current and #current.links > 0 then connect_ports (current) end
+end)
+links:connect ("objects-changed", function ()
+  local group = current
+  if group then
+    -- Removing a device can withdraw its links before its ports. Give
+    -- the port manager the same registry snapshot before comparing IDs.
+    Core.sync (function () verify (group) end)
+  end
+end)
 mm:connect ("notify::voice-call-in-progress", update)
 mm:connect ("notify::voice-call-audio-path", update)
 nodes:connect ("objects-changed", update)
 ports:connect ("objects-changed", update)
+links:activate ()
 nodes:activate ()
 ports:activate ()

@@ -176,6 +176,36 @@ test_hold (void)
 }
 
 static void
+test_link_confirmation (void)
+{
+  g_autoptr (GObject) session = g_object_new (G_TYPE_OBJECT, NULL);
+  CallPolicy p = { 0 };
+
+  /* Discovering an active call does not authorize capture. */
+  call_policy_session (&p, TRUE, session, FALSE);
+  call_policy_confirm_capture (&p, TRUE);
+  g_assert_true (p.prefs->muted);
+  p.unmute_pending = TRUE;
+  call_policy_confirm_capture (&p, FALSE);
+  g_assert_false (p.unmute_pending);
+  g_assert_true (p.prefs->muted);
+  p.unmute_pending = TRUE;
+  call_policy_confirm_capture (&p, TRUE);
+  g_assert_false (p.unmute_pending);
+  g_assert_false (p.prefs->muted);
+
+  call_policy_session (&p, FALSE, NULL, FALSE);
+  call_policy_session (&p, TRUE, session, FALSE);
+  g_assert_false (p.prefs->muted);
+  WANT ("mute");
+  p.unmute_pending = TRUE;
+  call_policy_reset (&p);
+  call_policy_confirm_capture (&p, TRUE);
+  g_assert_true (p.prefs->muted);
+  call_policy_session (&p, FALSE, NULL, FALSE);
+}
+
+static void
 test_matrix (void)
 {
   g_autoptr (GObject) session = g_object_new (G_TYPE_OBJECT, NULL);
@@ -223,5 +253,7 @@ int main (void)
   g_print ("PASS active handset, speaker, jack, mute, hold/resume, owner change and mismatched gates\n");
   test_hold ();
   g_print ("PASS owner loss on hold, canceled unmute and same-owner resume\n");
+  test_link_confirmation ();
+  g_print ("PASS microphone link confirmation and revoked capture permission\n");
   test_matrix ();
 }

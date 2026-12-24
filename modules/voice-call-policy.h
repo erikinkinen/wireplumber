@@ -38,6 +38,7 @@ typedef enum {
 void call_policy_session (CallPolicy *policy, gboolean in_progress,
     GObject *session, gboolean observed_setup);
 void call_policy_reset (CallPolicy *policy);
+void call_policy_confirm_capture (CallPolicy *policy, gboolean open);
 gboolean call_policy_request (CallPolicy *policy, const gchar *command);
 CallAction call_policy_next (CallPolicy *policy);
 const gchar * call_policy_status (const CallPolicy *policy);

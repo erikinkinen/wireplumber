@@ -69,6 +69,16 @@ call_policy_reset (CallPolicy *p)
   }
 }
 
+/* Hardware uses the paired TX gates for confirmation. A software call
+ * has a separate microphone link and must wait for graph readback. */
+void
+call_policy_confirm_capture (CallPolicy *p, gboolean open)
+{
+  if (p->unmute_pending && p->session && open)
+    allow_capture (p);
+  p->unmute_pending = FALSE;
+}
+
 /* Neither an idle request nor the appearance of a new adapter can select
  * a route. A status query is observational, including while transitioning. */
 gboolean
@@ -142,10 +152,8 @@ call_policy_next (CallPolicy *p)
   if (p->mixer.capture || p->mixer.afe_capture) {
     if (p->mixer.capture != p->mixer.afe_capture)
       call_policy_reset (p);
-    else if (p->unmute_pending) {
-      allow_capture (p);
-      p->unmute_pending = FALSE;
-    }
+    else if (p->unmute_pending)
+      call_policy_confirm_capture (p, TRUE);
     if (!ready || p->prefs->muted)
       return CALL_CLOSE;
   }
