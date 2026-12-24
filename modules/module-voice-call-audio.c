@@ -19,7 +19,7 @@ G_DECLARE_FINAL_TYPE (WpVoiceCallAudio, wp_voice_call_audio,
 enum {
   PROP_ZERO, PROP_DEVICE, PROP_PROFILE,
   PROP_IP_READY, PROP_IP_STEPS, PROP_IP_LEVEL, PROP_IP_MUTED,
-  PROP_IP_CAPTURE, PROP_IP_SERIAL, N_PROPS
+  PROP_IP_CAPTURE, PROP_IP_SERIAL, PROP_IP_SPEAKER, N_PROPS
 };
 static GParamSpec *properties[N_PROPS];
 
@@ -38,8 +38,9 @@ struct _WpVoiceCallAudio {
   CallVolume *ip_volume;
   CallPolicy ip;
   CallAudioRequest *ip_request;
+  GSource *ip_switch;
   guint ip_serial;
-  gboolean ip_verified;
+  gboolean ip_verified, ip_speaker;
   guint ip_steps, ip_level;
   gboolean ip_muted, ip_ready;
   CallAudioBus *bus;
@@ -135,6 +136,9 @@ ip_status (WpVoiceCallAudio *self)
 {
   if (!self->ip_ready || !self->ip_verified || !self->ip.prefs)
     return NULL;
+  if (self->ip_speaker)
+    return self->ip.prefs->muted ? "active speaker=1 muted=1" :
+        "active speaker=1 muted=0";
   return self->ip.prefs->muted ? "active speaker=0 muted=1" :
       "active speaker=0 muted=0";
 }
@@ -142,6 +146,10 @@ ip_status (WpVoiceCallAudio *self)
 static void
 ip_reply (WpVoiceCallAudio *self)
 {
+  if (self->ip_switch) {
+    g_source_destroy (self->ip_switch);
+    g_clear_pointer (&self->ip_switch, g_source_unref);
+  }
   if (self->ip_request)
     call_audio_request_complete (g_steal_pointer (&self->ip_request),
         ip_status (self));
@@ -157,15 +165,40 @@ ip_report (WpVoiceCallAudio *self, guint serial, gint capture)
 
   self->ip_verified = capture == ip_capture (self);
   call_policy_confirm_capture (&self->ip, self->ip_verified && capture == 1);
+  /* The old ports can disappear before the new profile is ready. */
+  if (!self->ip_verified && self->ip_switch)
+    return;
   ip_reply (self);
 }
 
 static void
-update_ip_capture (WpVoiceCallAudio *self)
+update_ip_route (WpVoiceCallAudio *self)
 {
+  gboolean speaker = self->ip.prefs && self->ip.prefs->speaker;
+  gboolean changed = self->ip_speaker != speaker;
+
   self->ip_verified = FALSE;
+  self->ip_speaker = speaker;
   self->ip_serial++;
+  /* Retire links to the old route before requesting another profile. */
   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_SERIAL]);
+  if (changed)
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_SPEAKER]);
+}
+
+static gboolean
+ip_switch_timeout (gpointer data)
+{
+  WpVoiceCallAudio *self = data;
+
+  /* A missing route must never select the loudspeaker later. Keep the
+   * user's microphone preference when reverting to the primary route. */
+  g_clear_pointer (&self->ip_switch, g_source_unref);
+  self->ip.prefs->speaker = FALSE;
+  self->ip_verified = FALSE;
+  ip_reply (self);
+  update_ip_route (self);
+  return G_SOURCE_REMOVE;
 }
 
 static void
@@ -179,7 +212,7 @@ reset (gpointer data)
   self->ip_verified = FALSE;
   ip_reply (self);
   if (self->ip.session)
-    update_ip_capture (self);
+    update_ip_route (self);
   clear_volume (self);
   call_policy_reset (p);
   g_atomic_int_inc (&self->generation);
@@ -373,9 +406,28 @@ static void
 request_ip (WpVoiceCallAudio *self, CallAudioRequest *req, const gchar *cmd)
 {
   gboolean unmute = g_str_equal (cmd, "unmute");
+  gboolean speaker = g_str_equal (cmd, "speaker");
 
-  if (g_str_equal (cmd, "status") || g_str_equal (cmd, "auto")) {
+  if (g_str_equal (cmd, "status")) {
     call_audio_request_complete (req, ip_status (self));
+    return;
+  }
+  if (speaker || g_str_equal (cmd, "auto")) {
+    if (self->ip_request || !self->ip_verified ||
+        (speaker && g_strcmp0 (wp_properties_get (self->args, "ip.speaker"),
+            "true"))) {
+      call_audio_request_complete (req, NULL);
+    } else if (self->ip_speaker == speaker) {
+      call_audio_request_complete (req, ip_status (self));
+    } else {
+      g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
+
+      self->ip_request = req;
+      self->ip.prefs->speaker = speaker;
+      wp_context_timeout_add (WP_CONTEXT (wp_core_get_main_context (core)),
+          &self->ip_switch, 1800, ip_switch_timeout, self, NULL);
+      update_ip_route (self);
+    }
     return;
   }
 
@@ -396,7 +448,7 @@ request_ip (WpVoiceCallAudio *self, CallAudioRequest *req, const gchar *cmd)
     self->ip.unmute_pending = TRUE;
   else
     call_policy_request (&self->ip, "mute");
-  update_ip_capture (self);
+  update_ip_route (self);
 }
 
 static void
@@ -502,7 +554,7 @@ set_ip_session (WpVoiceCallAudio *self, GObject *session, gboolean setup)
 
   ip_ready_changed (FALSE, self);
   call_policy_session (&self->ip, session != NULL, session, setup);
-  update_ip_capture (self);
+  update_ip_route (self);
   if (session) {
     g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
     self->ip_volume = call_volume_new (core, self->ip_steps - 1,
@@ -663,6 +715,9 @@ get_property (GObject *object, guint prop, GValue *value, GParamSpec *pspec)
     case PROP_IP_SERIAL:
       g_value_set_uint (value, self->ip_serial);
       break;
+    case PROP_IP_SPEAKER:
+      g_value_set_boolean (value, self->ip_speaker);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop, pspec);
   }
@@ -693,6 +748,8 @@ wp_voice_call_audio_class_init (WpVoiceCallAudioClass *klass)
       NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   properties[PROP_IP_SERIAL] = g_param_spec_uint ("ip-capture-serial", NULL,
       NULL, 0, G_MAXUINT, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_IP_SPEAKER] = g_param_spec_boolean ("ip-speaker", NULL,
+      NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   g_object_class_install_properties (object, N_PROPS, properties);
   g_signal_new_class_handler ("report-ip-capture", G_TYPE_FROM_CLASS (klass),
       G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION, G_CALLBACK (ip_report), NULL, NULL,

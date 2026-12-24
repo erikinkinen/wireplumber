@@ -24,10 +24,12 @@ local audio = Plugin.find ("voice-call-audio")
 local started = mm["voice-call-in-progress"]
 local path = mm["voice-call-audio-path"]
 
-local function matches (props)
+local function matches (props, media)
   local name = props["device.name"]
   return audio and props["device.api"] == "alsa" and name and name ~= "" and
-      name == audio["device-name"] and putils.hasVoiceCallRoutes (props)
+      name == audio["device-name"] and
+      ((media == "modem" and putils.hasVoiceCallRoutes (props)) or
+       (media == "ip" and props["device.voice-call.profile.ip.speaker"]))
 end
 
 local function reselect ()
@@ -43,7 +45,9 @@ local function reselect ()
   for device in alsa_devs_om:iterate () do
     local props = device.properties
     if state_changed or props["device.voice-call.profile.modem"] or
-        props["device.voice-call.profile.ip"] or putils.hasVoiceCallRoutes (props) then
+        props["device.voice-call.profile.ip"] or
+        props["device.voice-call.profile.ip.speaker"] or
+        putils.hasVoiceCallRoutes (props) then
       source:call ("push-event", "select-profile", device, nil)
     end
   end
@@ -53,16 +57,23 @@ mm:connect ("notify::voice-call-in-progress", reselect)
 mm:connect ("notify::voice-call-audio-path", reselect)
 
 if audio then
-  audio:connect ("notify::target-profile", function ()
-    if not started or path ~= "modem" then
+  local function reselect_route (media)
+    if not started or path ~= media then
       return
     end
     local source = Plugin.find ("standard-event-source")
     for device in alsa_devs_om:iterate () do
-      if matches (device.properties) then
+      if matches (device.properties, media) then
         source:call ("push-event", "select-profile", device, nil)
       end
     end
+  end
+
+  audio:connect ("notify::target-profile", function ()
+    reselect_route ("modem")
+  end)
+  audio:connect ("notify::ip-speaker", function ()
+    reselect_route ("ip")
   end)
 end
 
@@ -96,8 +107,12 @@ SimpleEventHook {
     end
 
     local target
-    if path == "modem" and matches (device.properties) then
-      target = audio["target-profile"]
+    if matches (device.properties, path) then
+      if path == "modem" then
+        target = audio["target-profile"]
+      elseif audio["ip-speaker"] then
+        target = device.properties["device.voice-call.profile.ip.speaker"]
+      end
     end
     local mapped
     selected_profile, mapped = putils.findVoiceCallProfile (

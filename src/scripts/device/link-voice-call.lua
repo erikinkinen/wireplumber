@@ -30,7 +30,12 @@ for i, db in ipairs (levels) do
   gains[i - 1] = 10 ^ (db / 20)
 end
 local endpoints = {}
-for _, role in ipairs ({"playback", "capture", "sink", "source"}) do
+local roles = {"playback", "capture", "sink", "source"}
+if args.speakerPlayback or args.speakerCapture then
+  table.insert (roles, "speakerPlayback")
+  table.insert (roles, "speakerCapture")
+end
+for _, role in ipairs (roles) do
   local name = args[role]
   if type (name) ~= "string" or name == "" or endpoints[name] then
     log:warning ("Missing or ambiguous IP call endpoints")
@@ -39,18 +44,30 @@ for _, role in ipairs ({"playback", "capture", "sink", "source"}) do
   endpoints[name] = role
 end
 
+local names = {}
+for name in pairs (endpoints) do table.insert (names, name) end
 local nodes = ObjectManager {
   Interest {
     type = "node",
-    Constraint { "node.name", "c", args.playback, args.capture, args.sink, args.source },
+    Constraint { "node.name", "c", table.unpack (names) },
   },
 }
 local ports = ObjectManager { Interest { type = "port" } }
 local links = ObjectManager { Interest { type = "link" } }
 local function find_ports ()
   local roles, ids, result, sink = {}, {}, {}
+  local speaker = audio["ip-speaker"]
   for node in nodes:iterate () do
     local role = endpoints[node.properties["node.name"]]
+    -- Require the old profile to disappear before connecting its
+    -- replacement. A pair of ports from different routes is unusable.
+    if speaker then
+      if role == "playback" or role == "capture" then return end
+      if role == "speakerPlayback" then role = "playback" end
+      if role == "speakerCapture" then role = "capture" end
+    elseif role == "speakerPlayback" or role == "speakerCapture" then
+      return
+    end
     if not role or ids[role] then return end
     if role == "sink" then sink = node end
     ids[role] = node["bound-id"]
@@ -272,7 +289,8 @@ update = function ()
   if not current then
     local gain, mute = monitor (sink)
     if not gain then return end
-    current = { sink = sink, gain = gain, muted = mute, ports = target, links = {} }
+    current = { sink = sink, gain = gain, muted = mute, ports = target, links = {},
+                speaker = audio["ip-speaker"] }
   end
   apply (current, gains[level], muted)
 end
@@ -288,7 +306,13 @@ audio:connect ("notify::ip-volume-level", update)
 audio:connect ("notify::ip-volume-muted", update)
 audio:connect ("notify::ip-volume-ready", update)
 audio:connect ("notify::ip-capture-serial", function ()
-  if current and #current.links > 0 then connect_ports (current) end
+  if not current or current.speaker ~= audio["ip-speaker"] then
+    failed = false
+    clear ()
+    update ()
+  elseif #current.links > 0 then
+    connect_ports (current)
+  end
 end)
 links:connect ("objects-changed", function ()
   local group = current

@@ -80,16 +80,32 @@ function putils.compareProfiles (a, b, scores)
   end
 end
 
+local function modemProfile (props, name)
+  return name == props["device.voice-call.profile.modem"] or
+      name == props["device.voice-call.profile.modem.speaker"] or
+      name == props["device.voice-call.profile.modem.headset"]
+end
+
+local function ipProfile (props, name)
+  return name == props["device.voice-call.profile.ip"] or
+      name == props["device.voice-call.profile.ip.speaker"]
+end
+
 -- A configured call profile must not be restored as an ordinary media
 -- preference after a call ends or when the session manager restarts.
 function putils.isVoiceCallProfile (props, profile)
-  return profile.name == props["device.voice-call.profile.modem"] or
-      profile.name == props["device.voice-call.profile.modem.speaker"] or
-      profile.name == props["device.voice-call.profile.modem.headset"] or
-      profile.name == props["device.voice-call.profile.ip"]
+  return modemProfile (props, profile.name) or ipProfile (props, profile.name)
 end
 
--- Adding either alternate route opts the device into managed modem audio.
+-- Never apply the IP path's calibrated volume to a modem profile, even if
+-- the card configuration maps the same profile to both paths.
+function putils.isIPVoiceCallProfile (props, name)
+  local ip = props["device.voice-call.profile.ip"]
+  return ip and ip ~= "" and ip ~= "off" and name and name ~= "" and
+      name ~= "off" and ipProfile (props, name) and not modemProfile (props, name)
+end
+
+-- Only alternate modem routes opt the device into managed modem audio.
 function putils.hasVoiceCallRoutes (props)
   return props["device.voice-call.profile.modem.speaker"] ~= nil or
       props["device.voice-call.profile.modem.headset"] ~= nil
@@ -102,18 +118,23 @@ function putils.findVoiceCallProfile (props, profiles, path, requested)
   local modem = props["device.voice-call.profile.modem"]
   local ip = props["device.voice-call.profile.ip"]
   local managed = putils.hasVoiceCallRoutes (props)
-  local mapped = modem ~= nil or ip ~= nil or managed
-  local target = (path == "modem" and modem) or (path == "ip" and ip)
+  local ip_speaker = props["device.voice-call.profile.ip.speaker"]
+  local mapped = modem ~= nil or ip ~= nil or managed or ip_speaker ~= nil
+  local target = "off"
   local best, off
 
-  -- No automatic microphone when the plugin is missing or still preparing.
-  if path == "modem" and managed then
-    target = "off"
-    if modem and modem ~= "" and modem ~= "off" and requested and
-        requested ~= "" and requested ~= ip and (requested == modem or
-        requested == props["device.voice-call.profile.modem.speaker"] or
-        requested == props["device.voice-call.profile.modem.headset"]) then
-      target = requested
+  if path == "ip" then
+    local name = (requested == ip_speaker and ip_speaker) or ip
+    if putils.isIPVoiceCallProfile (props, name) then
+      target = name
+    end
+  elseif path == "modem" and modem and modem ~= "" and modem ~= "off" then
+    -- No automatic microphone when the plugin is missing or still preparing.
+    local name = modem
+    if managed then name = requested end
+    if name and name ~= "" and modemProfile (props, name) and
+        not ipProfile (props, name) then
+      target = name
     end
   end
 

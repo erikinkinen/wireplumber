@@ -55,6 +55,50 @@ assert (putils.isVoiceCallProfile (props, headset))
 assert (pick (props, profiles, "modem", headset.name) == headset)
 headset.available = "no"
 assert (pick (props, profiles, "modem", headset.name) == off)
+
+-- A speaker request belongs to exactly one path. A stale modem request
+-- must not enable the IP speaker when an IP call starts.
+local ip_speaker = { name = "VoiceCallIP (Speaker)", priority = 103 }
+table.insert (profiles, ip_speaker)
+props["device.voice-call.profile.ip.speaker"] = ip_speaker.name
+assert (putils.isVoiceCallProfile (props, ip_speaker))
+assert (putils.isIPVoiceCallProfile (props, ip.name))
+assert (putils.isIPVoiceCallProfile (props, ip_speaker.name))
+assert (not putils.isIPVoiceCallProfile (props, speaker.name))
+assert (pick (props, profiles, "ip") == ip)
+assert (pick (props, profiles, "ip", speaker.name) == ip)
+assert (pick (props, profiles, "ip", ip_speaker.name) == ip_speaker)
+assert (pick (props, profiles, "ip") == ip)
+assert (pick (props, profiles, "modem", ip_speaker.name) == off)
+assert (pick (props, profiles, "modem", speaker.name) == speaker)
+ip_speaker.available = "no"
+assert (pick (props, profiles, "ip", ip_speaker.name) == off)
+selected, mapped = pick (props, { ip, speaker, ip_speaker }, "ip", ip_speaker.name)
+assert (mapped and not selected)
+ip_speaker.available = "yes"
+
+-- Aliasing either IP endpoint to a modem profile is unsafe in both
+-- directions, including on cards with no managed modem routes.
+props["device.voice-call.profile.ip.speaker"] = speaker.name
+assert (not putils.isIPVoiceCallProfile (props, speaker.name))
+assert (pick (props, profiles, "ip", speaker.name) == off)
+assert (pick (props, profiles, "modem", speaker.name) == off)
+props["device.voice-call.profile.ip"] = modem.name
+assert (pick (props, profiles, "ip") == off)
+assert (pick (props, profiles, "modem", modem.name) == off)
 props["device.voice-call.profile.modem"] = nil
 props["device.voice-call.profile.ip"] = nil
 assert (pick (props, profiles, "modem", speaker.name) == off)
+
+-- The alternate IP route needs a primary IP profile and does not opt
+-- the modem into managed audio.
+local simple = { ["device.voice-call.profile.ip.speaker"] = ip_speaker.name }
+assert (not putils.hasVoiceCallRoutes (simple))
+assert (pick (simple, profiles, "ip", ip_speaker.name) == off)
+simple["device.voice-call.profile.ip"] = ip.name
+simple["device.voice-call.profile.modem"] = modem.name
+assert (pick (simple, profiles, "modem") == modem)
+assert (pick (simple, profiles, "ip", ip_speaker.name) == ip_speaker)
+simple["device.voice-call.profile.ip.speaker"] = modem.name
+assert (pick (simple, profiles, "modem") == off)
+assert (pick (simple, profiles, "ip", modem.name) == off)
