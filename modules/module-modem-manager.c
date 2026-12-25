@@ -21,6 +21,7 @@ struct _WpModemManager {
   GDBusObjectManager *manager;
   GHashTable *calls;
   gboolean in_progress;
+  gboolean present;
   gchar *audio_path;
   GObject *session;
   gboolean observed_setup;
@@ -56,6 +57,7 @@ G_DEFINE_TYPE (WpModemManager, wp_modem_manager, WP_TYPE_PLUGIN)
 enum {
   PROP_0,
   PROP_IN_PROGRESS,
+  PROP_PRESENT,
   PROP_AUDIO_PATH,
   PROP_SESSION,
   PROP_OBSERVED_SETUP,
@@ -91,6 +93,9 @@ wp_modem_manager_get_property (GObject * object, guint id, GValue * value,
     case PROP_IN_PROGRESS:
       g_value_set_boolean (value, self->in_progress);
       break;
+    case PROP_PRESENT:
+      g_value_set_boolean (value, self->present);
+      break;
     case PROP_AUDIO_PATH:
       g_value_set_string (value, self->audio_path);
       break;
@@ -113,7 +118,7 @@ update_state (WpModemManager * self)
   GHashTableIter iter;
   gpointer call;
   guint active = 0;
-  gboolean in_progress = FALSE, complete = TRUE;
+  gboolean in_progress = FALSE, complete = TRUE, present = FALSE;
   g_autoptr (GVariant) path = NULL;
   const gchar *audio_path = NULL;
   GObject *session = NULL;
@@ -127,6 +132,8 @@ update_state (WpModemManager * self)
       continue;
     }
 
+    if (g_variant_get_int32 (state) != MM_CALL_STATE_TERMINATED)
+      present = TRUE;
     switch (g_variant_get_int32 (state)) {
       case MM_CALL_STATE_ACTIVE:
         if (++active == 1) {
@@ -173,6 +180,12 @@ update_state (WpModemManager * self)
   }
 
   g_object_freeze_notify (G_OBJECT (self));
+  /* Do not treat held, waiting or unclassified calls as an invitation to
+   * route a new communication stream to the phone's microphone. */
+  if (self->present != (present || !complete)) {
+    self->present = present || !complete;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_PRESENT]);
+  }
   if (g_set_object (&self->session, session))
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SESSION]);
   if (self->observed_setup != observed_setup) {
@@ -426,6 +439,8 @@ wp_modem_manager_class_init (WpModemManagerClass * klass)
   object_class->get_property = wp_modem_manager_get_property;
   object_class->finalize = wp_modem_manager_finalize;
   properties[PROP_IN_PROGRESS] = g_param_spec_boolean ("voice-call-in-progress",
+      NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_PRESENT] = g_param_spec_boolean ("voice-call-present",
       NULL, NULL, FALSE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
   properties[PROP_AUDIO_PATH] = g_param_spec_string ("voice-call-audio-path",
       NULL, NULL, NULL, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);

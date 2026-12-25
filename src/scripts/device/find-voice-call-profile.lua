@@ -21,13 +21,16 @@ alsa_devs_om = ObjectManager {
 
 mm = Plugin.find ("modem-manager")
 local audio = Plugin.find ("voice-call-audio")
-local started = mm["voice-call-in-progress"]
-local path = mm["voice-call-audio-path"]
+local started = mm and mm["voice-call-in-progress"]
+local path = mm and mm["voice-call-audio-path"]
 
-local function matches (props, media)
+local function matches (device, media)
+  local props = device.properties
   local name = props["device.name"]
   return audio and props["device.api"] == "alsa" and name and name ~= "" and
       name == audio["device-name"] and
+      (props["device.voice-call.managed"] ~= "true" or
+       device["bound-id"] == audio["device-id"]) and
       ((media == "modem" and putils.hasVoiceCallRoutes (props)) or
        (media == "ip" and putils.hasIPVoiceCallProfile (props)))
 end
@@ -52,17 +55,19 @@ local function reselect ()
   end
 end
 
-mm:connect ("notify::voice-call-in-progress", reselect)
-mm:connect ("notify::voice-call-audio-path", reselect)
+if mm then
+  mm:connect ("notify::voice-call-in-progress", reselect)
+  mm:connect ("notify::voice-call-audio-path", reselect)
+end
 
 if audio then
   local function reselect_route (media)
-    if not started or path ~= media then
+    if media == "modem" and (not started or path ~= media) then
       return
     end
     local source = Plugin.find ("standard-event-source")
     for device in alsa_devs_om:iterate () do
-      if matches (device.properties, media) then
+      if matches (device, media) then
         source:call ("push-event", "select-profile", device, nil)
       end
     end
@@ -71,6 +76,16 @@ if audio then
   audio:connect ("notify::target-profile", function ()
     reselect_route ("modem")
   end)
+  local function reselect_managed ()
+    local source = Plugin.find ("standard-event-source")
+    for device in alsa_devs_om:iterate () do
+      if device.properties["device.voice-call.managed"] == "true" then
+        source:call ("push-event", "select-profile", device, nil)
+      end
+    end
+  end
+  audio:connect ("notify::device-id", reselect_managed)
+  audio:connect ("notify::ip-active", reselect_managed)
   -- One route change can notify several properties together.
   local ip_route = putils.ipVoiceCallRoute (audio)
   local function ip_route_changed ()
@@ -99,12 +114,17 @@ SimpleEventHook {
       return
     end
 
-    if not started then
-      return
-    end
-
     local device = event:get_subject ()
     local dev_name = device.properties["device.name"] or ""
+    local media = path
+    -- Standalone Communication streams affect only the opted-in card.
+    -- Return it to the ordinary profile policy when the pair disappears.
+    if matches (device, "ip") and audio["ip-active"] then
+      media = "ip"
+    elseif not started or (media == "ip" and
+        device.properties["device.voice-call.managed"] == "true") then
+      return
+    end
 
     local profiles = {}
     for p in device:iterate_params ("EnumProfile") do
@@ -115,8 +135,8 @@ SimpleEventHook {
     end
 
     local target
-    if matches (device.properties, path) then
-      if path == "modem" then
+    if matches (device, media) then
+      if media == "modem" then
         target = audio["target-profile"]
       else
         local route = putils.ipVoiceCallRoute (audio)
@@ -126,10 +146,12 @@ SimpleEventHook {
           target = device.properties["device.voice-call.profile.ip." .. route] or "off"
         end
       end
+    elseif device.properties["device.voice-call.managed"] == "true" then
+      target = "off"
     end
     local mapped
     selected_profile, mapped = putils.findVoiceCallProfile (
-        device.properties, profiles, path, target)
+        device.properties, profiles, media, target)
     if mapped and not selected_profile then
       log:warning (device, "No matching voice or off profile for " .. dev_name)
       event:stop_processing ()
@@ -146,3 +168,7 @@ SimpleEventHook {
 }:register ()
 
 alsa_devs_om:activate ()
+
+if audio then
+  require ("voice-call-links").start (audio)
+end

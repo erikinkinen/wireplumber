@@ -8,6 +8,7 @@
 -- that need to be linked.
 
 stream_utils = require ("stream-utils")
+local communication = require ("communication")
 futils = require ("filter-utils")
 
 log = Log.open_topic ("s-linking")
@@ -18,7 +19,7 @@ handles.timeout_source = nil
 
 function handle_stream (source, stream)
   -- Only handle subject streams
-  if stream:get_kind () ~= StreamKind.SUBJECT then
+  if stream:get_kind () ~= StreamKind.SUBJECT or communication.is_managed (stream) then
     return
   end
 

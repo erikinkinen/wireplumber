@@ -34,12 +34,15 @@ test(
 )
 
 if alsa_call_dep.found()
-  call_tests = ['voice-call-policy', 'voice-call-mixer']
+  call_tests = ['voice-call-policy', 'voice-call-mixer', 'voice-call-ucm']
   if get_option('dbus-tests')
     call_tests += ['call-audio-bus']
   endif
   foreach name : call_tests
     args = name == 'voice-call-mixer' ? ['-Wl,--wrap=snd_ctl_open'] : []
+    if name == 'voice-call-ucm'
+      args += ['-Wl,--wrap=snd_use_case_mgr_open']
+    endif
     test('modules/' + name,
       executable('test-' + name, name + '.c', '../../modules/' + name + '.c',
         include_directories: include_directories('../../modules'),

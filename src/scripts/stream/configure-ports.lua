@@ -6,6 +6,7 @@
 -- SPDX-License-Identifier: MIT
 
 stream_utils = require ("stream-utils")
+local communication = require ("communication")
 
 log = Log.open_topic ("s-stream")
 
@@ -88,6 +89,7 @@ SimpleEventHook {
 
     local stream_props = stream:get_properties ()
     if stream:get_kind () ~= StreamKind.TARGET and
+        not communication.is_managed (stream) and
         stream_utils.get_boolean_property (stream_props, "autoconnect") and
         not stream_props:get_boolean ("stream.dont-remix") then
       return

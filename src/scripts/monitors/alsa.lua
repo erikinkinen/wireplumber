@@ -9,6 +9,8 @@ SPLIT_PCM_PARENT_OFFSET = 256
 SPLIT_PCM_OFFSET = 512
 
 cutils = require ("common-utils")
+local putils = require ("profile-utils")
+local call_audio = Plugin.find ("voice-call-audio")
 log = Log.open_topic ("s-monitors")
 
 config = {}
@@ -530,6 +532,7 @@ function createNode(parent, id, obj_type, factory, properties)
         properties, dev, subdev, profile, profile_desc)
   end
 
+  putils.configureCallNode (dev_props, properties, profile, stream)
   if cutils.parseBool (properties ["node.disabled"]) then
     log:notice ("ALSA node " .. properties["node.name"] .. " disabled")
     return
@@ -643,6 +646,13 @@ function createDevice(parent, id, factory, properties)
   local node_names = {}
   id_name_table[id] = node_names
   properties["spa.object.id"] = id
+  if call_audio and factory == "api.alsa.acp.device" and
+      properties["api.alsa.use-ucm"] ~= "false" then
+    local call_props = call_audio:call ("prepare-card", properties)
+    for k, v in pairs (call_props) do
+      properties[k] = v
+    end
+  end
   local device = SpaDevice(factory, properties)
   if device then
     device:connect("create-object", function (...)

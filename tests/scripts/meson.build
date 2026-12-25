@@ -10,6 +10,13 @@ script_tester = executable('script-tester',
 )
 
 test(
+  'scripts/device/communication',
+  script_tester,
+  args: ['script-tests', 'device/communication.lua', '--no-audio'],
+  env: common_env,
+)
+
+test(
   'scripts/device/voice-call-profile',
   script_tester,
   args: ['script-tests', 'device/voice-call-profile.lua', '--no-audio'],

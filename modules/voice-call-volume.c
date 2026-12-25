@@ -7,6 +7,8 @@
 #include <spa/pod/iter.h>
 #include "voice-call-volume.h"
 
+WP_DEFINE_LOCAL_LOG_TOPIC ("m-voice-call-volume")
+
 /* Hardware speech has no host PCM. A disposable null sink lets desktop
  * controls adjust that path without opening a stream on the sound card. */
 struct _CallVolume {
@@ -138,6 +140,15 @@ startup_timeout (gpointer data)
   return G_SOURCE_REMOVE;
 }
 
+static void
+on_nodes_installed (GObject *object, GAsyncResult *res, gpointer data)
+{
+  g_autoptr (GError) error = NULL;
+
+  if (!wp_object_activate_finish (WP_OBJECT (object), res, &error))
+    wp_warning_object (object, "Failed to watch call volume: %s", error->message);
+}
+
 void
 call_volume_watch_ready (CallVolume *self, CallVolumeReadyFunc callback)
 {
@@ -157,7 +168,7 @@ call_volume_watch_ready (CallVolume *self, CallVolumeReadyFunc callback)
   wp_context_timeout_add (WP_CONTEXT (wp_core_get_main_context (core)),
       &self->startup, 1000, startup_timeout, self, NULL);
   wp_object_activate (WP_OBJECT (self->nodes),
-      WP_OBJECT_MANAGER_FEATURE_INSTALLED, NULL, NULL, NULL);
+      WP_OBJECT_MANAGER_FEATURE_INSTALLED, NULL, on_nodes_installed, NULL);
 }
 
 /* A volume-up key may unmute before it sets a positive volume. Keep the

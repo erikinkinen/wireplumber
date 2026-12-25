@@ -513,4 +513,35 @@ described above.
    of expressing a quality-versus-latency preference; see
    :ref:`config_settings` and :ref:`config_bluetooth`.
 
+Managed telephone audio
+-----------------------
+
+Building with ``-Dvoice-call-audio=enabled`` adds a controller to the voice
+call profile policy. The controller binds to one local ALSA card. Ordinary
+cards keep their existing profile policy. To opt in, a UCM configuration
+must provide mutually exclusive ``Earpiece``, ``Speaker`` and ``Headset``
+devices on ``VoiceCall``, ``VoiceCallIP`` or both. Each verb declares
+``CallCardId`` as ``${CardId}`` and ``CallMicrophoneJack`` as the microphone
+sensor in ``SectionVerb.Value``. Its headset device provides ``JackControl``.
+
+* On ``VoiceCall``, identify the route
+  control in ``CallRouteControl`` and supply its enum labels in
+  ``CallRouteOff``, ``CallRouteEarpiece``, ``CallRouteHeadset`` and
+  ``CallRouteSpeaker``. Supply both transmit gates in ``CallCaptureSwitch``
+  and ``CallCaptureGate``, the receiver controls in ``CallPlaybackVolume``
+  and ``CallPlaybackSwitch``.
+* On ``VoiceCallIP``, set ``CallPlaybackLevels`` to a space-separated list
+  of increasing downlink gains in dB ending at zero. The UCM device
+  sequences set the analog gain at the upper end of each route's curve.
+
+The modem owns the hostless speech path. The monitor suppresses its PCM
+nodes and keeps the IP call nodes internal. An eligible pair of playback and
+capture streams with ``media.role = Communication`` activates the IP profile
+even without a modem call. Both streams belong to the same PipeWire client
+and share the same ``node.group`` when set. Applications can use mono or
+stereo channels. Explicit targets stay under the ordinary linking policy.
+The controller verifies the private output volume and both playback links.
+Microphone mute withdraws all capture links. Removing the pair restores the
+normal media profile. A pair discovered on restart starts muted.
+
 .. _pipewire-props(7): https://docs.pipewire.org/page_man_pipewire-props_7.html

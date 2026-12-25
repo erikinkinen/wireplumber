@@ -147,3 +147,55 @@ assert (not putils.hasVoiceCallRoutes (wired))
 assert (pick (wired, profiles, "ip", ip_headset.name) == off)
 wired["device.voice-call.profile.ip"] = ip.name
 assert (pick (wired, profiles, "ip", ip_headset.name) == ip_headset)
+
+-- Match ACP's UCM mapping, independently of generated or renamed nodes.
+local managed = {
+  ["device.voice-call.managed"] = "true",
+  ["device.voice-call.profile.ip"] = "VoiceCallIP (Earpiece)",
+  ["device.voice-call.profile.ip.speaker"] = "VoiceCallIP (Speaker)",
+  ["device.voice-call.profile.ip.headset"] = "VoiceCallIP (Headset)",
+}
+local configure = putils.configureCallNode
+local endpoint = putils.ipVoiceCallEndpoint
+for route, device in pairs ({ primary = "Earpiece", speaker = "Speaker", headset = "Headset" }) do
+  for stream, suffix in pairs ({ playback = "sink", capture = "source" }) do
+    local node = {
+      ["node.name"] = "renamed-node",
+      ["device.id"] = "41",
+      ["api.alsa.pcm.stream"] = stream,
+    }
+    local profile = "VoiceCallIP: " .. device .. ": " .. suffix
+    configure ({}, node, profile, stream)
+    assert (not node["media.class"] and not node["node.disabled"])
+    configure (managed, node, profile, stream)
+    local ep = endpoint (node, 41)
+    assert (ep and ep.role == stream and ep.route == route)
+    assert (not endpoint (node, 42))
+    node["media.class"] = "Audio/Sink"
+    assert (not endpoint (node, 41))
+    local hostless = {}
+    configure (managed, hostless, "VoiceCall: " .. device .. ": " .. suffix, stream)
+    assert (hostless["node.disabled"])
+  end
+end
+local invalid = {}
+configure (managed, invalid, "VoiceCallIP: Earpiece: sink", "capture")
+assert (invalid["node.disabled"])
+local media = {}
+configure (managed, media, "HiFi: Speaker: sink", "playback")
+assert (not media["node.disabled"] and not media["media.class"])
+
+local map = { downlink = { MONO = 1 }, uplink = { MONO = 2 },
+    playback = { FL = 3, FR = 4 }, capture = { MONO = 5 } }
+local ports = putils.ipVoiceCallPorts (map)
+assert (ports.down_left == 1 and ports.down_right == 1)
+assert (ports.up_left == 2 and not ports.up_right)
+map.uplink = { FL = 6, FR = 7 }
+map.downlink = { FL = 8, FR = 9 }
+ports = putils.ipVoiceCallPorts (map)
+assert (ports.up_left == 6 and ports.up_right == 7)
+assert (ports.down_left == 8 and ports.down_right == 9)
+for _, bad in ipairs ({ { MONO = 1, FL = 2 }, { FR = 2 }, { AUX0 = 5 }, {} }) do
+  map.uplink = bad
+  assert (not putils.ipVoiceCallPorts (map))
+end

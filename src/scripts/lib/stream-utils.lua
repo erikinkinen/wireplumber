@@ -161,6 +161,9 @@ function module.can_link (stream, target, stream_om)
   local target_dir = target:get_direction ()
   local target_props = target:get_properties ()
 
+  -- Only the call policy may link the private UCM speech endpoints.
+  if target_props["node.voice-call.route"] then return false end
+
   -- Streams must have opposite direction, otherwise they must be both input
   -- and the target must have valid monitor ports
   if stream_dir == target_dir then

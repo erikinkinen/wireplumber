@@ -150,6 +150,7 @@ if alsa_call_dep.found()
       'module-voice-call-audio.c',
       'voice-call-policy.c',
       'voice-call-mixer.c',
+      'voice-call-ucm.c',
       'voice-call-volume.c',
       'call-audio-bus.c',
     ],

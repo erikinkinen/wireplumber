@@ -118,6 +118,65 @@ function putils.hasIPVoiceCallProfile (props)
       props["device.voice-call.profile.ip.headset"] ~= nil
 end
 
+-- ACP names the PCM mapping after its UCM profile and direction. Classify
+-- it before the node is published, independent of bus paths, node naming
+-- rules and deduplication. Never expose a managed call PCM to desktop apps.
+function putils.configureCallNode (card, props, profile, stream)
+  if card["device.voice-call.managed"] ~= "true" then return end
+  if not profile:match ("^VoiceCall") then return end
+  local suffix = stream == "capture" and "source" or "sink"
+  local device, direction = profile:match ("^VoiceCallIP: (.+): (%w+)$")
+  local name = device and ("VoiceCallIP (" .. device .. ")")
+  for _, route in ipairs ({ "primary", "headset", "speaker" }) do
+    local key = "device.voice-call.profile.ip" ..
+        (route == "primary" and "" or "." .. route)
+    local ip = card[key]
+    if name == ip and putils.isIPVoiceCallProfile (card, ip) and
+        direction == suffix and not props["api.alsa.split.position"] and
+        (stream == "capture" or stream == "playback") then
+      props["media.class"] = stream == "capture" and
+          "Audio/Source/Internal" or "Audio/Sink/Internal"
+      props["node.voice-call.route"] = route
+      return
+    end
+  end
+  -- The modem owns the converters for hostless calls. Also reject unknown
+  -- call mappings or incomplete profile information on a managed device.
+  props["node.disabled"] = true
+end
+
+-- Only private nodes belonging to the currently bound card may participate.
+function putils.ipVoiceCallEndpoint (props, id)
+  if not id or id == 0 or tonumber (props["device.id"]) ~= id then return end
+  local route = props["node.voice-call.route"]
+  local stream = props["api.alsa.pcm.stream"]
+  if route and ((stream == "playback" and props["media.class"] == "Audio/Sink/Internal") or
+      (stream == "capture" and props["media.class"] == "Audio/Source/Internal")) then
+    return { role = stream, route = route }
+  end
+end
+
+-- Duplicate a mono downlink to the two outputs and a mono microphone to
+-- both inputs of a stereo communication stream. Never guess a channel map.
+function putils.ipVoiceCallPorts (channels)
+  local function layout (map)
+    if not map then return end
+    for channel in pairs (map) do
+      if channel ~= "MONO" and channel ~= "FL" and channel ~= "FR" then return end
+    end
+    if map.MONO and not map.FL and not map.FR then return map.MONO end
+    if not map.MONO and map.FL and map.FR then return map.FL, map.FR end
+  end
+  local dl, dr = layout (channels.downlink)
+  local ul, ur = layout (channels.uplink)
+  local left, right = layout (channels.playback)
+  local mic, extra = layout (channels.capture)
+  if dl and ul and left and right and mic and not extra then
+    return { down_left = dl, down_right = dr or dl, up_left = ul, up_right = ur,
+        left = left, right = right, mic = mic }
+  end
+end
+
 -- The profile hook and link policy must agree even while the two jack
 -- sensors disagree. No route means that neither direction may run.
 function putils.ipVoiceCallRoute (audio)
