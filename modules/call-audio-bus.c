@@ -12,6 +12,7 @@
 static const gchar xml[] =
     "<node>"
     "  <interface name='" SERVICE "'>"
+    "    <property name='HandsetActive' type='b' access='read'/>"
     "    <method name='Request'>"
     "      <arg type='s' name='command' direction='in'/>"
     "      <arg type='s' name='reply' direction='out'/>"
@@ -23,7 +24,7 @@ struct _CallAudioBus {
   GDBusConnection *connection;
   GMainContext *context;
   guint registration, owner, watch;
-  gboolean acquired;
+  gboolean acquired, handset;
   gchar *client;
   CallAudioRequest *pending;
   CallAudioRequestFunc request;
@@ -78,6 +79,36 @@ request_timeout (gpointer data)
 {
   reset_policy (data);
   return G_SOURCE_REMOVE;
+}
+
+/* The display power policy can observe the confirmed output without
+ * owning the call controls or learning anything about the caller. */
+static GVariant *
+get_property (GDBusConnection * connection, const gchar * sender,
+    const gchar * path, const gchar * interface, const gchar * name,
+    GError ** error, gpointer data)
+{
+  CallAudioBus *bus = data;
+
+  return g_variant_new_boolean (bus->handset);
+}
+
+void
+call_audio_bus_set_handset (CallAudioBus * bus, gboolean active)
+{
+  GVariantBuilder changes;
+
+  if (!bus || bus->handset == active)
+    return;
+  bus->handset = active;
+  if (!bus->acquired)
+    return;
+  g_variant_builder_init (&changes, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add (&changes, "{sv}", "HandsetActive",
+      g_variant_new_boolean (active));
+  g_dbus_connection_emit_signal (bus->connection, NULL, OBJECT_PATH,
+      "org.freedesktop.DBus.Properties", "PropertiesChanged",
+      g_variant_new ("(sa{sv}as)", SERVICE, &changes, NULL), NULL);
 }
 
 static void
@@ -161,7 +192,10 @@ CallAudioBus *
 call_audio_bus_new (GDBusConnection * connection, CallAudioRequestFunc request,
     CallAudioResetFunc reset, gpointer data, GError ** error)
 {
-  static const GDBusInterfaceVTable vtable = { .method_call = method_call };
+  static const GDBusInterfaceVTable vtable = {
+    .method_call = method_call,
+    .get_property = get_property,
+  };
   g_autoptr (GDBusNodeInfo) node = NULL;
   CallAudioBus *bus;
 

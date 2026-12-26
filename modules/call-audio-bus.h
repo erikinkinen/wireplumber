@@ -23,6 +23,7 @@ typedef void (*CallAudioResetFunc) (gpointer data);
 CallAudioBus *call_audio_bus_new (GDBusConnection * connection,
     CallAudioRequestFunc request, CallAudioResetFunc reset, gpointer data,
     GError ** error);
+void call_audio_bus_set_handset (CallAudioBus * bus, gboolean active);
 void call_audio_bus_free (CallAudioBus * bus);
 
 /* Takes the request. Pass NULL unless the actual state can be verified. */

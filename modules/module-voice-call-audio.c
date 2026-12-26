@@ -152,6 +152,24 @@ ip_status (WpVoiceCallAudio *self)
       "active speaker=0 muted=0";
 }
 
+/* Publish the confirmed earpiece, never the requested speaker setting.
+ * Muting the microphone doesn't change the output route. */
+static void
+publish_handset (WpVoiceCallAudio *self)
+{
+  CallPolicy *p = &self->policy;
+  gboolean active;
+
+  if (self->ip.session)
+    active = self->ip_ready && self->ip_verified && self->ip_available &&
+        !self->ip_speaker && !self->ip_headset;
+  else
+    active = p->session && p->profile_known && p->mixer_known &&
+        p->profile == WP_VOICE_CALL_ROUTE_EARPIECE &&
+        p->mixer.route == p->profile && !p->mixer.headphone;
+  call_audio_bus_set_handset (self->bus, active);
+}
+
 static void
 ip_reply (WpVoiceCallAudio *self)
 {
@@ -174,6 +192,7 @@ ip_report (WpVoiceCallAudio *self, guint serial, gint capture)
     return;
 
   self->ip_verified = capture == ip_capture (self);
+  publish_handset (self);
   call_policy_confirm_capture (&self->ip, self->ip_verified && capture == 1);
   /* The old ports can disappear before the new profile is ready. */
   if (!self->ip_verified && self->ip_switch)
@@ -197,6 +216,8 @@ update_ip_route (WpVoiceCallAudio *self)
   self->ip_speaker = speaker;
   self->ip_headset = headset;
   self->ip_available = available;
+  if (speaker_changed || headset_changed || available_changed || !p->session)
+    publish_handset (self);
   self->ip_serial++;
   /* Retire links to the old route before requesting another profile. */
   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_SERIAL]);
@@ -218,6 +239,7 @@ ip_jack_changed (WpVoiceCallAudio *self, const WpVoiceCallMixerState *state)
     if (!p->mixer_known && p->prefs->muted && !p->unmute_pending)
       return;
     p->mixer_known = FALSE;
+    publish_handset (self);
     call_policy_reset (p);
   } else {
     if (p->mixer_known && state->headphone == p->mixer.headphone &&
@@ -256,6 +278,7 @@ reset (gpointer data)
   WpVoiceCallAudio *self = data;
   CallPolicy *p = &self->policy;
 
+  call_audio_bus_set_handset (self->bus, FALSE);
   reply (self, NULL);
   call_policy_reset (&self->ip);
   self->ip_verified = FALSE;
@@ -387,6 +410,7 @@ done (GObject *object, GAsyncResult *res, gpointer data)
     clear_volume (self);
     self->faulted = TRUE;
     p->mixer_known = FALSE;
+    publish_handset (self);
     call_policy_reset (p);
     p->target = WP_VOICE_CALL_ROUTE_OFF;
     notify_profile (self);
@@ -400,6 +424,7 @@ done (GObject *object, GAsyncResult *res, gpointer data)
   p->mixer = job->state;
   p->mixer_known = TRUE;
   read_profile (self);
+  publish_handset (self);
   switch (call_policy_next (p)) {
     case CALL_CLOSE:
       submit (self, MIXER_CLOSE);
@@ -558,6 +583,7 @@ set_call (WpVoiceCallAudio *self, gboolean active, GObject *session, gboolean se
       wp_context_timeout_add (WP_CONTEXT (wp_core_get_main_context (core)),
           &self->timer, 200, tick, self, NULL);
     call_policy_session (&self->policy, active, session, setup);
+    publish_handset (self);
     notify_profile (self);
     check_now (self);
   } else
@@ -600,6 +626,7 @@ ip_ready_changed (gboolean ready, gpointer data)
   }
   if (self->ip_ready != ready) {
     self->ip_ready = ready;
+    publish_handset (self);
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_IP_READY]);
   }
 }
@@ -705,6 +732,7 @@ on_bus (WpVoiceCallAudio *self)
       (self->discover && !self->device_id))
     return;
   self->bus = call_audio_bus_new (connection, request, reset, self, &error);
+  publish_handset (self);
   if (!self->bus)
     wp_warning_object (self, "Cannot register call controls: %s", error->message);
 }

@@ -146,6 +146,37 @@ check (GDBusConnection * peer, const gchar * command, const gchar * reply,
   expect (peer, &result, reply, error_code);
 }
 
+static gboolean
+handset (GDBusConnection *peer)
+{
+  g_autoptr (GAsyncResult) result = NULL;
+  g_autoptr (GVariant) value = NULL, flag = NULL;
+  g_autoptr (GError) error = NULL;
+
+  g_dbus_connection_call (peer, SERVICE, OBJECT_PATH,
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new ("(ss)", SERVICE, "HandsetActive"), G_VARIANT_TYPE ("(v)"),
+      G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, NULL, done, &result);
+  WAIT_FOR (result != NULL);
+  value = g_dbus_connection_call_finish (peer, result, &error);
+  g_assert_no_error (error);
+  g_variant_get (value, "(v)", &flag);
+  return g_variant_get_boolean (flag);
+}
+
+static void
+changed (GDBusConnection *connection, const gchar *sender, const gchar *path,
+    const gchar *iface, const gchar *name, GVariant *params, gpointer data)
+{
+  guint *count = data;
+  g_autoptr (GVariant) dict = g_variant_get_child_value (params, 1);
+  gboolean active;
+
+  g_assert_true (g_variant_lookup (dict, "HandsetActive", "b", &active));
+  g_assert_cmpint (active, ==, *count == 0);
+  (*count)++;
+}
+
 static void
 test_bus (GTestDBus * daemon)
 {
@@ -164,6 +195,19 @@ test_bus (GTestDBus * daemon)
   g_assert_no_error (error);
   g_assert_nonnull (bus);
   barrier (wp);
+  guint count = 0;
+  guint watch = g_dbus_connection_signal_subscribe (second, SERVICE,
+      "org.freedesktop.DBus.Properties", "PropertiesChanged", OBJECT_PATH,
+      SERVICE, G_DBUS_SIGNAL_FLAGS_NONE, changed, &count, NULL);
+  g_assert_false (handset (second));
+  call_audio_bus_set_handset (bus, TRUE);
+  call_audio_bus_set_handset (bus, TRUE);
+  g_assert_true (handset (second));
+  call_audio_bus_set_handset (bus, FALSE);
+  g_assert_false (handset (second));
+  WAIT_FOR (count == 2);
+  g_dbus_connection_signal_unsubscribe (second, watch);
+  g_test_message ("Read-only handset state, one signal per transition");
   g_assert_null (call_audio_bus_new (wp, request, reset, &p, &error));
   g_assert_error (error, G_IO_ERROR, G_IO_ERROR_EXISTS);
   g_clear_error (&error);
