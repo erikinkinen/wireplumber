@@ -133,6 +133,14 @@ shared_library(
 )
 
 shared_library(
+  'wireplumber-module-bluez-reconnect',
+  ['module-bluez-reconnect.c', 'bluez-reconnect.c'],
+  install : true,
+  install_dir : wireplumber_module_dir,
+  dependencies : [wp_dep, gio_dep],
+)
+
+shared_library(
   'wireplumber-module-modem-manager',
   [
     'module-modem-manager.c'

@@ -16,6 +16,10 @@ SimpleEventHook {
   },
   execute = function(event)
     local id = event:get_data ("device-sub-id")
+    local reconnect = Plugin.find ("bluez-reconnect")
+    if reconnect and not event:get_data ("bluez-device-refresh") then
+      reconnect:call ("set-device", id, "")
+    end
 
     log:debug("Remove device: " .. tostring (id))
   end

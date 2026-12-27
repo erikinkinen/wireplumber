@@ -18,8 +18,22 @@ source = nil
 logind_plugin = nil
 monitor = nil
 
+-- WpSpaDevice emits object-removed and create-object synchronously for a
+-- property update. The hooks run later. Mark only a matching replacement so
+-- that a profile change keeps the disconnect reason and retry budget intact.
+local removal
+
 function createBluezDevice (parent, id, type, factory, properties)
   source = source or Plugin.find ("standard-event-source")
+
+  if removal then
+    if removal.parent == parent and removal.id == id and
+        removal.serial == properties["api.bluez5.device"] and
+        removal.path == properties["api.bluez5.path"] then
+      removal.event:set_data ("bluez-device-refresh", true)
+    end
+    removal = nil
+  end
 
   local e = source:call ("create-event", "create-bluez-device", parent, nil)
   e:set_data ("device-properties", properties)
@@ -35,6 +49,21 @@ function removeBluezDevice(parent, id)
 
   local e = source:call ("create-event", "remove-bluez-device", parent, nil)
   e:set_data ("device-sub-id", id)
+
+  removal = nil
+  local device = parent:get_managed_object (id)
+  local props = device and device.properties
+  if props and props["api.bluez5.device"] and props["api.bluez5.path"] then
+    removal = { parent = parent, id = id, event = e,
+        serial = props["api.bluez5.device"], path = props["api.bluez5.path"] }
+    -- Release the event even when the device is gone for good.
+    Core.idle_add (function ()
+      if removal and removal.event == e then
+        removal = nil
+      end
+      return false
+    end)
+  end
 
   log:info ("BT device " .. tostring (id) .. " disconnected")
   EventDispatcher.push_event (e)
@@ -77,6 +106,10 @@ if logind_plugin then
     if seat_state == "active" then
       monitor = createMonitor()
     elseif monitor then
+      local reconnect = Plugin.find ("bluez-reconnect")
+      if reconnect then
+        reconnect:call ("clear-devices")
+      end
       monitor:deactivate(Feature.SpaDevice.ENABLED)
       monitor = nil
     end

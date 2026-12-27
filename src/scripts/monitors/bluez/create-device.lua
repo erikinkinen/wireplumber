@@ -24,11 +24,15 @@ AsyncEventHook {
         local factory = event:get_data ("factory")
         local monitor = event:get_subject ()
         local id = event:get_data ("device-sub-id")
+        local reconnect = Plugin.find ("bluez-reconnect")
 
         log:info (monitor, "Handling device " .. properties["device.name"])
 
         -- Don't do anything if this device is disabled
         if properties:get_boolean ("device.disabled") then
+          if reconnect then
+            reconnect:call ("set-device", id, "")
+          end
           log:notice ("Bluez device " .. properties["device.name"] .. " disabled")
           transition:advance ()
           event:stop_processing ()
@@ -38,6 +42,9 @@ AsyncEventHook {
         -- Create the BT device
         local device = SpaDevice (factory, properties)
         if device == nil then
+          if reconnect then
+            reconnect:call ("set-device", id, "")
+          end
           log:notice ("Could not create '" .. factory .. "' device")
           transition:advance ()
           event:stop_processing ()
@@ -77,6 +84,18 @@ AsyncEventHook {
         -- Store the device even if it is not connected, so that its settings
         -- are kept while BlueZ connects its profiles
         monitor:store_managed_object (id, device)
+
+        -- Leave explicit per-device SPA auto-connect rules in charge.
+        if reconnect then
+          local path = properties["api.bluez5.path"]
+          local seat = Core.test_feature ("monitor.bluez.seat-monitoring") and
+              Plugin.find ("logind")
+          if (seat and seat:call ("get-state") ~= "active") or
+              properties["bluez5.auto-connect"] ~= nil then
+            path = nil
+          end
+          reconnect:call ("set-device", id, path or "")
+        end
 
         -- Deactivate the device and stop processing if connection is not 'connected'
         if properties["api.bluez5.connection"] ~= "connected" then
